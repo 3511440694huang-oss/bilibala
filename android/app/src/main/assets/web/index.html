@@ -385,7 +385,7 @@ addEventListener('unhandledrejection',function(e){var m=String((e.reason&&e.reas
       <button class="btn btn--primary" id="mon-add2" type="button">加一路</button>
     </div>
 
-    <p class="mon-foot" id="mon-foot">最多同时看 6 路；单击瓦片开声（同时只有一路出声），双击放大，长按拖动排序；右上角「横屏墙」或横过手机铺满屏；离开这页会停止拉流。</p>
+    <p class="mon-foot" id="mon-foot">最多同时看 6 路；单击瓦片放大并出声（同时只有一路出声），点小图换位，双击大画面退出放大，长按拖动排序；只剩一路时画面自动铺满；右上角「横屏墙」或横过手机铺满屏；离开这页会停止拉流。</p>
   </div>
 
   <div class="mon-wallbar" id="mon-wallbar" role="toolbar" aria-label="监控墙工具">
@@ -411,6 +411,9 @@ addEventListener('unhandledrejection',function(e){var m=String((e.reason&&e.reas
     <span class="mon-focus__online" id="mon-focus-online"></span>
     <button class="mon-ovbtn" id="mon-focus-sound" type="button" aria-label="声音：已静音" aria-pressed="false">
       <span data-ico="mute"></span>
+    </button>
+    <button class="mon-ovbtn" id="mon-focus-fs" type="button" aria-label="全屏播放">
+      <span data-ico="expand"></span>
     </button>
     <button class="mon-ovbtn" id="mon-focus-close" type="button" aria-label="收起放大">
       <span data-ico="collapse"></span>
@@ -501,6 +504,8 @@ addEventListener('unhandledrejection',function(e){var m=String((e.reason&&e.reas
   var video = document.getElementById("player");
   if (!video) { try { console.warn("bridge: #player missing"); } catch(e){} return; }
   var lastTitle = "哔哩吧啦";
+  /* 8.3 DASH：画面和声音是两条流。页面把声音轨写在 data-audio-url 上，
+     这里连同画面一起交给原生（play2）；单流播放没有这个属性，退回旧 play。 */
   var origPlay = video.play;
   video.play = function(){
     try {
@@ -513,7 +518,10 @@ addEventListener('unhandledrejection',function(e){var m=String((e.reason&&e.reas
         var pos = Math.max(0, Math.floor((video.currentTime || 0) * 1000));
         var key = video.dataset.key || "";
         var cover = video.dataset.cover || (location.origin + "/assets/idle.webp");
-        BR.play(lastTitle, location.origin + "/api/stream?u=" + m[1], pos, 0, key, cover);
+        var base = location.origin + "/api/stream?u=" + m[1];
+        var audio = video.dataset.audioUrl || "";
+        if (BR.play2) { BR.play2(lastTitle, base, audio, pos, 0, key, cover); }
+        else if (BR.play) { BR.play(lastTitle, base, pos, 0, key, cover); }
       }
       video.muted = true;
     } catch(e){}

@@ -33,6 +33,7 @@
   var uiHidden = false, hideTimer = 0;
   var hudTimer = 0, hintTimer = 0;
   var orient = 'auto', orientLocked = false;
+  var fsPrevOrient = '';   /* 进全屏前的方向；退出时还原，避免把用户旋屏锁顶成传感器跟随 */
 
   var G = {
     id: null, x0: 0, y0: 0, t0: 0, zone: 'mid', active: false, fs: false,
@@ -311,6 +312,8 @@
       lockShown = false;
       syncLock();
       if (locked) { hideUI(); }
+      /* 记下进全屏前的方向，退出时原样还回去（不要一律 auto，否则用户的旋屏锁会被顶掉） */
+      if (!fsPrevOrient) { fsPrevOrient = orient; }
       if (!orientLocked) { setOrientation('landscape'); }
       ensureBottom();
       showUI();
@@ -327,7 +330,9 @@
       hideHint();
       if (root) { root.classList.remove('rr-shown'); }
       dropBottom();
-      setOrientation('auto');
+      var back = fsPrevOrient || 'auto';
+      fsPrevOrient = '';
+      setOrientation(back);
     }
   }
 

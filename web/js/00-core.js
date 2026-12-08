@@ -2,11 +2,11 @@
    00-core.js · 共享运行时（lead 维护，视图只调用不要改）
    RR.$ RR.$$ RR.el RR.fmtTime RR.fmtCount RR.toast RR.sheet
    RR.api RR.post RR.store RR.settings RR.saveSettings RR.go RR.back
-   RR.on RR.emit RR.stations RR.station RR.view RR.ICO RR.iconize
+   RR.on RR.emit RR.stations RR.station RR.view RR.ICO RR.iconize RR.sysbar
    ============================================================ */
 (function () {
   'use strict';
-  var RR = window.RR = { version: '8.2.0', modules: {}, _subs: {} };
+  var RR = window.RR = { version: '8.6.0', modules: {}, _subs: {} };
 
   /* ---------- DOM ---------- */
   RR.$ = function (sel, root) { return (root || document).querySelector(sel); };
@@ -143,6 +143,50 @@
   if (window.matchMedia) {
     try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', function () { if (RR.settings().theme === 'system') RR.applyTheme(); }); } catch (e) { }
   }
+
+  /* ---------- 系统栏（沉浸式，8.5） ----------
+     监控墙要真正藏掉状态栏 + 全面屏小白条（非 edge-to-edge，隐藏后 WebView 自动铺满）。
+     多方可能同时要求隐藏（现在只有监控墙 'wall'）：keys 里还剩任意一个 key 就算 want；
+     want 没变化就不过桥，免得进/退墙边界、重复 setWall 把系统栏抖出来。
+     桥 = window.AndroidRadio.setImmersive(bool)（8.5 原生新增，和 setFullscreen 合并）；
+     没有桥（桌面 / 调试 / 旧包）静默跳过，不影响其它功能。
+     reset() = 清空全部 key 并强制重下一遍，用来收拾和原生端失同步的极端情况。 */
+  var sysKeys = {};              /* key -> true，用普通对象当 Set，ES5 */
+  var sysWant = false;           /* 当前是否要隐藏系统栏 */
+  var sysSent = false;           /* 上次下发给原生的值；页面起步按「系统栏是显示的」算 */
+  /* 工程里没有全局 BR：各视图都是 var BR = window.AndroidRadio 现取现用。
+     这里同样按「BR 优先、然后 AndroidRadio」的顺序取，两者都认，最后静默。 */
+  function sysBridge() {
+    var BR = window.BR;
+    if (BR && typeof BR.setImmersive === 'function') return BR;
+    var A = window.AndroidRadio;
+    if (A && typeof A.setImmersive === 'function') return A;
+    return null;
+  }
+  function sysFlush() {
+    var want = false;
+    for (var k in sysKeys) { if (sysKeys[k]) { want = true; break; } }
+    sysWant = want;
+    if (sysSent === want) return;
+    var B = sysBridge();
+    if (!B) return;
+    try { B.setImmersive(want); sysSent = want; } catch (e) { }
+  }
+  RR.sysbar = {
+    hide: function (key) {
+      if (key == null) return sysWant;
+      sysKeys[String(key)] = true;
+      sysFlush();
+      return sysWant;
+    },
+    show: function (key) {
+      if (key == null) sysKeys = {}; else delete sysKeys[String(key)];
+      sysFlush();
+      return sysWant;
+    },
+    reset: function () { sysKeys = {}; sysSent = null; sysFlush(); return sysWant; },
+    active: function () { return sysWant; }
+  };
 
   /* ---------- 事件 ---------- */
   RR.on = function (evt, fn) { (RR._subs[evt] || (RR._subs[evt] = [])).push(fn); return fn; };

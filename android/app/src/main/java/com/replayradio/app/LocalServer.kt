@@ -478,7 +478,7 @@ class LocalServer(private val ctx: Context) {
                 .put("index", idx).put("count", segments.size).put("current", cur)
                 .put("offset", within).put("remaining", (cur.optDouble("duration") - within).coerceAtLeast(0.0))
                 .put("next", JSONObject().put("title", nxt.optString("title")))
-                .put("playurl", "/api/playurl?bvid=${cur.optString("bvid")}&cid=${cur.optString("cid")}&qn=80")
+                .put("playurl", "/api/playurl?bvid=${cur.optString("bvid")}&cid=${cur.optString("cid")}&qn=0")
         } catch (e: Exception) {
             if (e.message == "no_station") JSONObject().put("empty", true).put("reason", "no_station")
             else JSONObject().put("error", e.message ?: "排期失败")
@@ -543,11 +543,12 @@ class LocalServer(private val ctx: Context) {
 
     private fun apiPlayUrl(out: OutputStream, q: Map<String, String>) {
         val bvid = q["bvid"] ?: ""; val cid = q["cid"] ?: ""
-        // 默认 1080P（qn=80）：带登录 Cookie 才真给得到，没登录 B 站会自动降到 720P
-        // 并在 accept 里如实体现，不是错误。qn 缺省/传 0 都按 80 走（回放没有服务端「自动档」）。
-        val qn = (q["qn"]?.toIntOrNull() ?: 80).let { if (it > 0) it else 80 }
+        // qn 缺省 / 0 = 自动：取这一期能给的最高档（DASH 里可能是 1080P60，8.2 之前
+        // 合流 MP4 最高只有 720P）。mp4=1 强制走合流 MP4 —— 网页解不开 DASH 时前端会降到这里。
+        val qn = q["qn"]?.toIntOrNull() ?: 0
+        val mp4 = q["mp4"] == "1"
         if (bvid.isEmpty() || cid.isEmpty()) { json(out, """{"error":"缺少 bvid/cid"}""", 400); return }
-        try { json(out, playUrlCached(bvid, cid, qn).toString()) }
+        try { json(out, playUrlCached(bvid, cid, qn, mp4).toString()) }
         catch (e: Exception) { json(out, JSONObject().put("error", e.message ?: "取播放地址失败").toString(), 502) }
     }
 
@@ -565,16 +566,18 @@ class LocalServer(private val ctx: Context) {
     private val WARM_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private fun playUrlCached(bvid: String, cid: String, qn: Int): JSONObject {
-        // 登录态也要进 key：登录/退出后同一期的可用档位完全不同（720P ↔ 1080P），
-        // 复用旧结果会让扫码登录后依旧只显示 720P，最多拖 10 分钟。
-        val key = "$bvid|$cid|$qn|${if (BiliApi.hasSess()) 1 else 0}"
+    private fun playUrlCached(bvid: String, cid: String, qn: Int, mp4: Boolean): JSONObject {
+        // 登录态、qn 和「要不要强行走 MP4」都要进 key：登录/退出后同一期的可用档位完全不同
+        // （720P ↔ 1080P60），复用旧结果会让扫码登录后依旧只显示 720P，最多拖 10 分钟。
+        val key = "$bvid|$cid|$qn|${if (mp4) 1 else 0}|${if (BiliApi.hasSess()) 1 else 0}"
         val hit = playCache[key]
         if (hit != null && System.currentTimeMillis() - hit.first < 10 * 60_000L) return hit.second
-        val j = BiliApi.playUrl(bvid, cid, qn)
+        val j = BiliApi.playUrl(bvid, cid, qn, mp4)
         if (playCache.size > 200) playCache.clear()
         playCache[key] = System.currentTimeMillis() to j
         warmMedia(j.optString("media"))
+        // DASH 的声音是另一条流；不预热的话第一次出声会慢半拍
+        warmMedia(j.optString("audio"))
         return j
     }
 
@@ -920,10 +923,13 @@ class LocalServer(private val ctx: Context) {
             val room = (q["room"] ?: "").trim()
             val mid = (q["mid"] ?: "").trim()
             val stKey = (q["station"] ?: "").trim()
+            // 画质档位：前端焦点格会要 10000(原画)，小图/默认 250(超清)。
+            // 不校验白名单——B 站拿不到该档会自己回落，current_qn 回的是实际档。
+            val qn = (q["qn"]?.toIntOrNull() ?: 0).let { if (it > 0) it else BiliApi.LIVE_QN_DEFAULT }
             val st = resolveStation(stKey)
             val info = when {
                 room.matches(Regex("\\d+")) ->
-                    BiliApi.playInfoByRoom(room, if (stKey.isNotEmpty()) st else null)
+                    BiliApi.playInfoByRoom(room, if (stKey.isNotEmpty()) st else null, qn)
                 mid.matches(Regex("\\d+")) -> {
                     val r = BiliApi.playInfoByMid(mid)
                     if (st != null && st.optString("mid") == mid) {
@@ -945,7 +951,7 @@ class LocalServer(private val ctx: Context) {
                             .put("qualities", JSONArray())
                             .put("current_qn", BiliApi.LIVE_QN_DEFAULT).put("hls", false)
                             .put("error", "这位主播还没绑定直播间")
-                    } else BiliApi.playInfoByRoom(r, st)
+                    } else BiliApi.playInfoByRoom(r, st, qn)
                 }
             }
             jsonObj(out, info)

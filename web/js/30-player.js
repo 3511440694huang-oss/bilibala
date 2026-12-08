@@ -120,9 +120,12 @@
     /* ---- 7.1 新增 ---- */
     locked: false, uiAway: false, uiTimer: 0, lockTimer: 0,
     dragging: false, stalled: false, previewBound: false,
-    qn: 0, mediaUrl: '', holdTimer: 0, tapTimer: 0, lastTapAt: 0,
+    qn: 0, mediaUrl: '', audioUrl: '', holdTimer: 0, tapTimer: 0, lastTapAt: 0,
     /* ---- 8.0：清晰度按接口实测档位；qnActual=这一期真实在放的档 ---- */
-    accept: [], qnActual: 0
+    accept: [], qnActual: 0,
+    /* ---- 8.3：DASH 分轨播放。split=画面和声音是两条流；splitTried=已经降级过一次；
+       mp4Locked=这一期已锁死合流 MP4（内部重试必须沿用，否则 DASH↔MP4 会来回打） ---- */
+    split: false, splitTried: false, mp4Locked: false, audioMissFrom: 0
   };
 
   /* 原生链路的健康度账本：只用来判断「原生位置可不可信」，不参与进度 */
@@ -251,20 +254,31 @@
   /* ============================================================
      三、取流地址
      ============================================================ */
-  function resolveMedia(it, force) {
-    var qn = wantQn();
-    var k = it.bvid + '|' + it.cid + '|' + qn;
+  /* 取流。返回 { url, audio, split }：
+     url   = 画面（DASH 时是纯视频轨；降级时是合流 MP4）
+     audio = 声音（DASH 才有；空串 = 画面自带声音）
+     mp4   = true 强制合流 MP4（网页解不开 DASH 时的兜底） */
+  function resolveMedia(it, force, mp4) {
+    /* 降级到合流 MP4 时 qn 归 0：durl 天花板本来就低，带 116 反而可能被上游拒（审计 P2） */
+    var qn = mp4 ? 0 : wantQn();
+    var k = it.bvid + '|' + it.cid + '|' + qn + (mp4 ? '|mp4' : '');
     var c = P.media[k];
-    if (!force && c && Date.now() - c.at < MEDIA_TTL) { return Promise.resolve(c.url); }
-    var url = '/api/playurl?bvid=' + encodeURIComponent(it.bvid) + '&cid=' + encodeURIComponent(it.cid) + '&qn=' + qn;
+    if (!force && c && Date.now() - c.at < MEDIA_TTL) { return Promise.resolve(c); }
+    var url = '/api/playurl?bvid=' + encodeURIComponent(it.bvid) + '&cid=' + encodeURIComponent(it.cid) +
+      '&qn=' + qn + (mp4 ? '&mp4=1' : '');
     return RR.api(url).then(function (d) {
       var u = d && (d.media || d.url || d.playurl);
       if (u && typeof u === 'object') { u = u.url || u.media || ''; }
       if (!u) { throw new Error((d && d.error) || '这一期没有可用的流'); }
-      u = absolute(u);
-      P.media[k] = { url: u, at: Date.now() };
+      var out = {
+        url: absolute(u),
+        audio: d && d.audio ? absolute(d.audio) : '',
+        split: !!(d && d.split && d.audio),
+        at: Date.now()
+      };
+      P.media[k] = out;
       cacheAccept(d);                       /* 这一期真实可用的档位，只认接口回的 accept */
-      return u;
+      return out;
     });
   }
 
@@ -490,15 +504,23 @@
     return P.queue[0];
   }
 
-  function play(item, startSec, isRetry) {
+  function play(item, startSec, isRetry, mp4) {
     var it = resolveItem(item);
     if (!it) { return Promise.resolve(false); }
-    if (!isRetry) { P.retries = 0; }
+    /* 只有「用户主动开播」（不是内部重试）才清降级锁定；内部重试要沿用，
+       否则 error 回调里一会儿 DASH 一会儿 MP4，形成无限打转（审计 P0）。 */
+    if (!isRetry) { P.retries = 0; P.splitTried = false; P.mp4Locked = false; }
+    var useMp4 = !!mp4 || !!P.mp4Locked;
     cancelToggle();                       /* 切源优先：挂起的连点意图作废 */
     var tok = ++P.token;
     var start = Math.max(0, Number(startSec) || 0);
     var v = E.video;
     if (!v) { return Promise.resolve(false); }
+    /* 切期/换档立即停旧声音：DASH 取流比 MP4 慢，不停的话旧音频会多响一会儿 */
+    if (!isRetry) {
+      var BR0 = window.AndroidRadio;
+      if (BR0 && BR0.stop) { try { BR0.stop(); } catch (e) { } }
+    }
     if (P.boost) { boostOff(); }
     P.item = it;
     P.error = false;
@@ -519,8 +541,9 @@
     markCurrent();
     if (RR.danmaku) { RR.danmaku.attach({ cid: it.cid, duration: it.dur || 0, title: it.title }); }
 
-    return resolveMedia(it, !!isRetry).then(function (url) {
+    return resolveMedia(it, !!isRetry, useMp4).then(function (src) {
       if (tok !== P.token) { return false; }
+      var url = src.url, audio = src.audio || '';
       v.dataset.key = it.bvid + '|' + it.cid;
       v.dataset.cover = coverOf(it.cover);
       /* 8.0：video 不再自带 poster —— B 站没封面时会给一张「灰底黑圈三角」，
@@ -530,13 +553,20 @@
         else { E.poster.hidden = true; E.poster.removeAttribute('src'); }
       }
       v.muted = true;                       /* 声音归原生；网页永远不出声 */
+      /* DASH：画面走视频轨，声音交给原生（play2）。合流 MP4 时 audio 为空，
+         桥接层会退回到旧的单流 play，行为与 8.2 一致。 */
       var nextSrc = '/api/stream?u=' + b64url(url);
+      var nextAudio = audio ? location.origin + '/api/stream?u=' + b64url(audio) : '';
+      P.split = !!src.split && !!audio;
+      P.audioUrl = nextAudio;
+      if (nextAudio) { v.dataset.audioUrl = nextAudio; }
+      else { try { delete v.dataset.audioUrl; } catch (e) { v.dataset.audioUrl = ''; } }
       if (v.getAttribute('src') === nextSrc) {
         try { v.load(); } catch (e) { }     /* 同一地址（比如换档后 URL 不变）：强制重开一次 */
       } else {
         v.src = nextSrc;
       }
-      P.mediaUrl = url;                     /* 原生重启时原样交回去 */
+      P.mediaUrl = nextSrc;                 /* 原生重启时原样交回去（本地代理地址） */
       P.dur = it.dur || 0;
       if (E.dur) { E.dur.textContent = P.dur ? RR.fmtTime(P.dur) : '--:--'; }
       try { v.currentTime = start; } catch (e) { }
@@ -722,6 +752,11 @@
     P.lastState = '';
     P.emitKey = '';
     P.mediaUrl = '';
+    P.audioUrl = '';
+    P.split = false;
+    P.splitTried = false;
+    P.mp4Locked = false;
+    P.audioMissFrom = 0;
     P.dragging = false;
     nativesReset();
     unfreeze();
@@ -736,6 +771,7 @@
       try { v.removeAttribute('src'); v.load(); } catch (e) { }
       v.dataset.key = '';
       v.dataset.cover = '';
+      try { delete v.dataset.audioUrl; } catch (e) { v.dataset.audioUrl = ''; }
       v.poster = '';
     }
     var BR = window.AndroidRadio;
@@ -758,6 +794,10 @@
     P.stopped = true;
     P.loading = false;
     P.applied = false;
+    P.audioUrl = '';
+    P.split = false;
+    P.mp4Locked = false;
+    P.audioMissFrom = 0;
     nativesReset();
     stallPaint(false);
     unfreeze();
@@ -765,7 +805,7 @@
     uiPaint();
     if (P.boost) { boostOff(); }
     var v = E.video;
-    if (v) { try { v.pause(); } catch (e) { } }
+    if (v) { try { v.pause(); } catch (e) { } try { delete v.dataset.audioUrl; } catch (e) { } }
     var BR = window.AndroidRadio;
     if (BR && BR.stop) { try { BR.stop(); } catch (e) { } }   /* 仲裁：同一时刻只能一个音源 */
     if (RR.danmaku) { RR.danmaku.pause(); }
@@ -916,7 +956,7 @@
     127: '8K', 126: '杜比视界', 125: 'HDR', 120: '4K', 116: '1080P60', 112: '1080P+',
     80: '1080P', 74: '720P60', 64: '720P', 32: '480P', 16: '360P', 6: '240P'
   };
-  var QN_FALLBACK = [80, 74, 64, 32];
+  var QN_FALLBACK = [116, 80, 74, 64, 32];
 
   function labelOf(qn) { return QN_LABEL[qn] || (qn > 0 ? ('QN ' + qn) : '自动'); }
 
@@ -941,9 +981,11 @@
     return best || 80;
   }
 
+  /* 0 = 自动：交给后端取这一期能给的最高档（DASH 下可能是 1080P60）。
+     旧版这里会拿 bestQn() 兜成 80，结果自动档永远上不去 1080P60。 */
   function wantQn() {
     var qn = +((RR.settings && RR.settings().qn) || 0);
-    return qn > 0 ? qn : bestQn();
+    return qn > 0 ? qn : 0;
   }
 
   function qnLabel(qn) {
@@ -1067,7 +1109,8 @@
     tip.className = 'muted';
     tip.style.cssText = 'font-size:12px;margin:12px 0 2px';
     tip.textContent = P.accept.length
-      ? ('这一期实际可用 ' + P.accept.length + ' 档，当前在放 ' + qnLabel(shown))
+      ? ('这一期实际可用 ' + P.accept.length + ' 档，当前在放 ' +
+         (cur > 0 ? qnLabel(shown) : (P.qnActual > 0 ? qnLabel(P.qnActual) + '（自动）' : '自动')))
       : '还没取到这一期的流，先按常用档位列';
     box.appendChild(tip);
     addQualityLoginHint(box, sh);
@@ -1162,6 +1205,7 @@
     if (!src || src.indexOf('/api/stream') < 0) { return null; }
     return {
       url: src,
+      audio: v.dataset.audioUrl || '',
       title: (E.title && E.title.textContent) || P.item.title || '正在播放',
       pos: Math.max(0, Math.round((v.currentTime || 0) * 1000)),
       live: false,
@@ -1185,8 +1229,18 @@
     npAt = now;
     var n = nowPlaying();
     try {
-      if (n) { BR.setNowPlaying(n.url, n.title, n.pos, false, n.playing); }
-      else if (!P.item) { BR.setNowPlaying('', '', 0, false, false); }
+      if (n) {
+        if (BR.setNowPlaying2) {
+          /* 8.3：url/audio 一次写全，避免两次 JNI 之间被 onUserLeaveHint 抢到空声音轨 */
+          BR.setNowPlaying2(n.url, n.title, n.pos, false, n.playing, n.audio || '');
+        } else {
+          BR.setNowPlaying(n.url, n.title, n.pos, false, n.playing);
+          if (BR.setNowAudio) { BR.setNowAudio(n.audio || ''); }
+        }
+      } else if (!P.item) {
+        BR.setNowPlaying('', '', 0, false, false);
+        if (BR.setNowAudio) { BR.setNowAudio(''); }
+      }
     } catch (e) { }
   }
 
@@ -1213,7 +1267,10 @@
       return false;
     }
     try {
-      if (!BR.showOverlay(n.title, n.url, n.pos, false)) { return false; }
+      var ok = BR.showOverlay2
+        ? BR.showOverlay2(n.title, n.url, n.audio || '', n.pos, false)
+        : BR.showOverlay(n.title, n.url, n.pos, false);
+      if (!ok) { return false; }
     } catch (e) { return false; }
     commitPause();                           /* 网页暂停、原生停声，悬浮窗接管 */
     return true;
@@ -1308,6 +1365,20 @@
     if (E.stage) { E.stage.classList.toggle('is-stall', on); }
   }
 
+  /* DASH 视频轨解不开（error / 迟迟没有 metadata）：这一期降回合流 MP4。
+     只降一次，降完 split=false，不会再触发；画面进度保持不变。 */
+  function splitFallback() {
+    if (!P.split || P.splitTried || !P.item) { return false; }
+    P.splitTried = true;
+    P.split = false;
+    P.mp4Locked = true;          /* 这一期后面的内部重试都用合流 MP4，不再回 DASH */
+    P.audioMissFrom = 0;
+    P.media = {};
+    note('这条高清流解不开，换回兼容画质', 'err');
+    play(P.item, position(), true, true);
+    return true;
+  }
+
   /* 原生确实卡死了：按「页面上的真相」重开一条流（不碰画面进度） */
   function restartNative() {
     var BR = window.AndroidRadio;
@@ -1320,10 +1391,19 @@
     N.pos = -1; N.advN = 0;          /* 新的这条流要重新证明自己在走 */
     N.lastRestart = Date.now();
     stallPaint(true, '正在重连声音…');
+    var v2 = E.video;
+    var src = (v2 && (v2.currentSrc || v2.src)) || P.mediaUrl || '';
+    var audio = (v2 && v2.dataset.audioUrl) || '';
     try {
-      BR.play((E.title && E.title.textContent) || P.item.title, P.mediaUrl || '',
-        Math.round(pos * 1000), Math.round(dur * 1000),
-        P.item.bvid + '|' + P.item.cid, coverOf(P.item.cover));
+      if (BR.play2) {
+        BR.play2((E.title && E.title.textContent) || P.item.title, src, audio,
+          Math.round(pos * 1000), Math.round(dur * 1000),
+          P.item.bvid + '|' + P.item.cid, coverOf(P.item.cover));
+      } else {
+        BR.play((E.title && E.title.textContent) || P.item.title, src,
+          Math.round(pos * 1000), Math.round(dur * 1000),
+          P.item.bvid + '|' + P.item.cid, coverOf(P.item.cover));
+      }
     } catch (e) { return false; }
     return true;
   }
@@ -1360,7 +1440,14 @@
     if (!posOk) {
       N.adv = 0; N.advN = 0; N.stallFrom = 0; N.restarts = 0;
       stallPaint(false);
+      /* 分轨后声音是独立一条流：原生一直读 0、页面已经在放 >3s，多半是音频轨挂了
+         （403/主机不在白名单/解码不支持）。连续 9s 就降回合流 MP4，别让画面正常却全程无声。 */
+      if (P.split && !P.splitTried && !v.paused && (+v.currentTime || 0) > 3) {
+        if (!P.audioMissFrom) { P.audioMissFrom = now; }
+        else if (now - P.audioMissFrom > 9000) { P.audioMissFrom = 0; splitFallback(); return; }
+      } else { P.audioMissFrom = 0; }
     } else {
+      P.audioMissFrom = 0;
       var atEnd = P.dur > 0 && posms >= P.dur * 1000 - 1200;
       /* 「在走」的判据：有播放意图 + 一次采样推进 ≥150ms + 推进速率 ≥ 实时的 15% */
       var moving = pwr && adv >= VT && dt > 0 && (adv / dt) > VTR;
@@ -1431,6 +1518,7 @@
     var d = v.duration;
     if (d && isFinite(d) && d > 0) { P.dur = d; }
     if (P.loading && !P.error && Date.now() - P.startingUntil > 9000 && v.readyState < 2) {
+      if (P.split && !P.splitTried && v.readyState < 2) { splitFallback(); return; }
       P.loading = false;
       showLoading(false);
       paintState();
@@ -2161,6 +2249,10 @@
 
   function onMediaError() {
     if (!P.item || P.error) { return; }
+    /* 分轨的纯视频轨解不开（HEVC-only / fMP4 不兼容）：先降合流 MP4 并锁住。
+       必须 return —— 另一个 error 监听器已经在 8.3 早期版本里和这里抢着重试，
+       结果每轮 DASH→MP4→DASH 打转，画面黑闪、进度还被覆写成 0。 */
+    if (splitFallback()) { return; }
     if (P.retries >= MAX_RETRY) { fail(); return; }
     P.retries++;
     var pos = position();
@@ -2169,7 +2261,7 @@
     clearTimeout(P.retryTimer);
     P.retryTimer = setTimeout(function () {
       if (!P.item || P.token === 0) { return; }
-      play(P.item, pos, true);
+      play(P.item, pos, true, P.mp4Locked);
     }, 700 * P.retries);
   }
 

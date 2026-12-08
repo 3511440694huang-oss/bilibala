@@ -39,7 +39,10 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -163,11 +166,17 @@ class OverlayService : Service() {
         private var instance: OverlayService? = null
 
         /** 起窗；已经在显示时只是换片源（不重建窗口）。 */
-        fun start(ctx: Context, url: String, title: String, posMs: Long, live: Boolean) {
+        /**
+         * @param audioUrl DASH 的声音轨；非空时和画面合成一路（MergingMediaSource），
+         *   否则小窗只有画面没有声音。合流 MP4 / 直播传空串。
+         */
+        fun start(ctx: Context, url: String, title: String, posMs: Long, live: Boolean,
+                  audioUrl: String = "") {
             if (url.isEmpty()) return
             val i = Intent(ctx, OverlayService::class.java).apply {
                 action = ACTION_START
                 putExtra("url", url)
+                putExtra("audioUrl", audioUrl)
                 putExtra("title", title)
                 putExtra("positionMs", posMs)
                 putExtra("live", live)
@@ -221,6 +230,7 @@ class OverlayService : Service() {
                         title = intent?.getStringExtra("title") ?: "哔哩吧啦",
                         posMs = intent?.getLongExtra("positionMs", 0L) ?: 0L,
                         isLive = intent?.getBooleanExtra("live", false) ?: false,
+                        audioUrl = intent?.getStringExtra("audioUrl") ?: "",
                     )
                 }
             }
@@ -291,7 +301,8 @@ class OverlayService : Service() {
     }
 
     /** 换片源 / 首次开播。直播不给起点也不给进度。 */
-    private fun applyPlay(url: String, title: String, posMs: Long, isLive: Boolean) {
+    private fun applyPlay(url: String, title: String, posMs: Long, isLive: Boolean,
+                          audioUrl: String = "") {
         val p = player ?: return
         live = isLive
         curTitle = title
@@ -299,12 +310,22 @@ class OverlayService : Service() {
         tvTitle?.text = title
         tvTime?.visibility = if (isLive) View.GONE else View.VISIBLE
         requestFocus()
-        val item = MediaItem.Builder()
-            .setUri(url)
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
-            .build()
         try {
-            p.setMediaItem(item, if (isLive) 0L else posMs.coerceAtLeast(0L))
+            // DASH 把画面和声音拆成两条流：这里必须合成一路，否则小窗只有画面。
+            // 合流 MP4 / 直播只有一条流，走单源分支。
+            val ds = DefaultDataSource.Factory(this)
+            val videoItem = MediaItem.Builder()
+                .setUri(url)
+                .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
+                .build()
+            val videoSrc = ProgressiveMediaSource.Factory(ds).createMediaSource(videoItem)
+            val src = if (audioUrl.isNotEmpty() && audioUrl != url) {
+                MergingMediaSource(
+                    videoSrc,
+                    ProgressiveMediaSource.Factory(ds).createMediaSource(MediaItem.fromUri(audioUrl))
+                )
+            } else videoSrc
+            p.setMediaSource(src, if (isLive) 0L else posMs.coerceAtLeast(0L))
             p.prepare()
             p.playWhenReady = true
         } catch (e: Exception) {

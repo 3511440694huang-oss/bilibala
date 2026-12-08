@@ -3218,9 +3218,13 @@ html.reduce-motion .mini{transition:none;}
 /* ============================================================
    31-monitor.css · 多路监控（view-monitor）
    8.0：横屏墙 / 一大多小焦点 / 拖动排序 / 自动排版
+   8.4：单路 solo 铺满 / 焦点几何改由类名给（mon-thumbs-N）/ 页头与焦点条过渡
    色调分层 / 24 圆角 / 胶囊按钮 44 / 统一 --ease
    渐变只用于视频上的可读性遮罩，不铺卡片；同屏零 backdrop-filter。
    ============================================================ */
+
+/* 8.4 局部缓动：只挂在 #view-monitor 作用域，全局 --ease 不动（别的视图不受影响） */
+#view-monitor{--mon-focus-ease:cubic-bezier(.2,.86,.24,1);}
 
 /* ---------- 页头 ---------- */
 #view-monitor .mon-head{
@@ -3296,6 +3300,8 @@ html.reduce-motion .mini{transition:none;}
   display:grid;gap:var(--sp-3);
   grid-template-columns:minmax(0,1fr);
   margin-bottom:var(--sp-4);
+  /* gap 进/出焦点与 solo 有变化：给 200ms，别让格子瞬间跳位 */
+  transition:gap 200ms var(--mon-focus-ease);
 }
 #view-monitor .mon-grid.mon-lay-2,
 #view-monitor .mon-grid.mon-lay-2x2{grid-template-columns:repeat(2,minmax(0,1fr));}
@@ -3327,11 +3333,22 @@ html.reduce-motion .mini{transition:none;}
   background:#0b0c0e;
   box-shadow:var(--shadow-ambient);
   animation:monIn 260ms var(--ease) backwards;
-  transition:opacity 220ms var(--ease),transform 220ms var(--ease);
+  transition:opacity 220ms var(--ease),transform 220ms var(--ease),border-radius 200ms var(--mon-focus-ease);
+  /* 8.6 性能：这里原来常驻 will-change:transform —— 6 路时 6 个视频层长期占着合成内存，
+     掉帧就是这么来的。现在只在 FLIP 那 380ms 由 #mon-grid.is-flipping 临时提权（见下条）。
+     绝不自己加 transition:transform——FLIP 期间 JS 会写内联 transition，
+     结束时 JS 负责清 transform/transition（见 43-monitor.js playFlip）。 */
+  /* 8.6：布局 / 绘制不外溢，换位、进出焦点时只重排自己的格子，不牵连整页。
+     不用 size containment：aspect-ratio 与绝对定位的 __video/__hit 都不受影响。 */
+  contain:layout paint;
   /* 长按拖动：手势不让 WebView 抢走（滚动 / 双击缩放 / 系统长按菜单） */
   touch-action:none;
   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
 }
+/* 8.6 性能：合成层提示只在 FLIP 期间存在。
+   43-monitor.js 的 flipLayout() 加 .is-flipping，dur+40ms 后移除，提示随之失效；
+   平时不加 → 6 路视频层不再长期占 GPU 合成内存。 */
+#view-monitor #mon-grid.is-flipping > .mon-cell{will-change:transform;}
 @keyframes monIn{from{opacity:0;transform:translateY(6px);}to{opacity:1;transform:none;}}
 #view-monitor .mon-cell.is-out{opacity:0;transform:scale(.98);pointer-events:none;}
 #view-monitor .mon-cell.is-dragging{
@@ -3345,6 +3362,11 @@ html.reduce-motion .mini{transition:none;}
   position:absolute;inset:0;
   width:100%;height:100%;
   object-fit:cover;background:#0b0c0e;
+  /* 8.6：自己带一层合成，FLIP 缩放 / 页面滚动时不再每帧重新光栅化。
+     只给 transform + backface-visibility：不许加 filter / backdrop-filter / transition
+     （每帧要重绘整帧视频，6 路必掉帧；object-fit 切换是硬切，不需要过渡）。 */
+  transform:translateZ(0);
+  backface-visibility:hidden;
   /* video 不吞事件：点击/长按/拖动都落到下面的 .mon-cell__hit */
   pointer-events:none;
 }
@@ -3494,58 +3516,13 @@ html.reduce-motion .mini{transition:none;}
 #view-monitor.is-focusing .mon-tools,
 #view-monitor.is-focusing .mon-note,
 #view-monitor.is-focusing .mon-foot{display:none;}
-#view-monitor .mon-grid.is-focus{
-  grid-template-columns:2fr 1fr;
-  gap:6px;
-}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main{
-  grid-column:1;grid-row:1 / -1;
-  align-self:center;justify-self:stretch;
-  width:100%;height:auto;max-height:100%;aspect-ratio:16/9;
-  border-radius:12px;background:#000;
-}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main .mon-cell__video{
-  object-fit:contain;background:#000;
-}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main .mon-cell__bar{display:none;}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main::after{
-  content:"";position:absolute;inset:0;z-index:5;
-  border-radius:inherit;pointer-events:none;
-  box-shadow:inset 0 0 0 1.5px var(--accent);
-}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini{
-  grid-column:2;grid-row:auto;
-  width:100%;height:100%;aspect-ratio:auto;
-  border-radius:12px;
-}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__video{object-fit:cover;}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__bar,
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__del{display:none;}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__st{font-size:11px;}
-#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__ss{display:none;}
-
-@media (orientation:landscape){
-  #view-monitor:not(.is-wall) .mon-grid.is-focus{aspect-ratio:8 / 3;}
-}
-
-/* 竖屏：大格在上、缩略在下一排（2/3 左右分栏在 390px 宽下会把焦点压到 130px 高） */
-@media (orientation:portrait){
-  #view-monitor .mon-grid.is-focus{grid-template-columns:repeat(3,minmax(0,1fr));}
-  #view-monitor .mon-grid.is-focus .mon-cell.is-focus-main{
-    grid-column:1 / -1;grid-row:1;
-    align-self:stretch;width:100%;height:auto;aspect-ratio:16/9;
-  }
-  #view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini{
-    grid-column:auto;grid-row:auto;
-    width:100%;height:auto;aspect-ratio:16/9;
-  }
-}
+/* 8.4：焦点几何全部搬到文末「8.4」段（is-focus + mon-thumbs-N 由类名给，
+   JS 不再写 grid-template-columns 内联）。上面 4 条 display:none 仍负责聚焦态收起页头。 */
 
 /* 焦点信息条（名称 / 标题 / 在线人数 / 声音 / 收起） */
 #view-monitor .mon-focusbar{
   position:fixed;left:50%;z-index:44;
   bottom:calc(84px + env(safe-area-inset-bottom,0px));
-  transform:translateX(-50%);
   display:flex;align-items:center;gap:8px;
   max-width:calc(100vw - 24px);
   padding:6px 6px 6px 14px;
@@ -3553,9 +3530,23 @@ html.reduce-motion .mini{transition:none;}
   background:rgba(12,13,15,.85);
   color:#fff;
   box-shadow:0 10px 30px rgba(0,0,0,.42);
-  transition:opacity 200ms var(--ease),transform 200ms var(--ease);
+  opacity:1;visibility:visible;
+  transform:translate(-50%,0);
+  transition:opacity 220ms var(--mon-focus-ease),
+             transform 220ms var(--mon-focus-ease),
+             visibility 0s;
 }
-#view-monitor .mon-focusbar[hidden]{display:none;}
+/* 出现/消失 = opacity + translateY(8px) 220ms（原来切 [hidden] 是硬出硬没）。
+   00-base 的 [hidden]{display:none!important} 让 opacity 过渡没有起点，必须盖掉它，
+   改用 visibility 承担「隐藏」语义（读屏也一并隐藏）。本段唯一的 !important。 */
+#view-monitor .mon-focusbar[hidden]{
+  display:flex !important;
+  opacity:0;visibility:hidden;pointer-events:none;
+  transform:translate(-50%,8px);
+  transition:opacity 220ms var(--mon-focus-ease),
+             transform 220ms var(--mon-focus-ease),
+             visibility 0s linear 220ms;
+}
 #view-monitor .mon-focus__txt{min-width:0;max-width:44vw;}
 #view-monitor .mon-focus__txt b{
   display:block;font-size:13px;font-weight:600;letter-spacing:-.01em;
@@ -3667,30 +3658,8 @@ html.reduce-motion .mini{transition:none;}
 }
 #view-monitor.is-wall .mon-cell__state{background:#0b0c0e;border-radius:inherit;}
 
-/* 墙内焦点（横屏）：左 2/3 + 右列等分缩略；竖屏手动进墙时沿用上大下小 */
-@media (orientation:landscape){
-  #view-monitor.is-wall .mon-grid.is-focus{
-    flex:1 1 auto;min-height:0;
-    width:100%;height:auto;margin:0;
-    align-content:stretch;
-    grid-template-columns:2fr 1fr;
-  }
-  #view-monitor.is-wall .mon-grid.is-focus .mon-cell.is-focus-main{
-    grid-column:1;grid-row:1 / -1;
-    width:100%;height:auto;max-height:100%;aspect-ratio:16/9;
-  }
-  #view-monitor.is-wall .mon-grid.is-focus .mon-cell.is-focus-mini{
-    grid-column:2;grid-row:auto;
-    width:100%;height:100%;aspect-ratio:auto;
-  }
-  /* 铺满：焦点大格也吃满左列（不再按 16:9 上下留黑） */
-  #view-monitor.is-wall .mon-grid.is-focus:not(.is-fit-contain) .mon-cell.is-focus-main{
-    height:100%;max-height:none;aspect-ratio:auto;align-self:stretch;
-  }
-  #view-monitor.is-wall .mon-grid.is-focus:not(.is-fit-contain) .mon-cell.is-focus-main .mon-cell__video{
-    object-fit:cover;
-  }
-}
+/* 墙内焦点：横屏左 2/3 + 右列等分缩略；竖屏手动进墙时沿用上大下小。
+   8.4 起几何统一在文末「8.4」段（同样用 mon-thumbs-N），这里不再重复。 */
 #view-monitor.is-wall .mon-focusbar{
   bottom:calc(12px + env(safe-area-inset-bottom,0px));
 }
@@ -3827,6 +3796,431 @@ html.reduce-motion .mini{transition:none;}
 /* 完整模式的宽度公式按新的 8px 上下留白重算 */
 #view-monitor.is-wall .mon-grid.is-fit-contain{
   width:min(100%, calc((100vh - 16px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - var(--wgaph)) * var(--wmul) + var(--wgapw)));
+}
+
+/* ============================================================
+   8.4 · 单路铺满（solo） / 焦点几何 / 过渡
+   ------------------------------------------------------------------
+   模式类名（契约 §1，全部由 JS 挂，CSS 不自己发明）：
+     solo ：#view-monitor.is-solo + #mon-grid.is-solo（只剩 1 路）
+     focus：#view-monitor.is-focusing + #mon-grid.is-focus + mon-thumbs-1..5
+     grid ：其余，上面的 8.0 / 8.1 规则原样生效
+   互斥保险：焦点规则一律 :not(.is-solo)（视图 + 栅格两级），
+             solo 规则一律 :not(.is-focusing)，两者不会同时命中几何规则。
+   ============================================================ */
+
+/* ---------- C1 · 页头 / 工具条 / 说明：160ms 淡出 + 高度收起 ---------- */
+/* 不用 display:none 硬切：max-height 从各自上限收到 0，配 opacity 一起 160ms。
+   上限按 390px 宽的自然高度留余量（实测 70/50/60/58，均有余量），收起前段不会有空白带。 */
+#view-monitor .mon-head,
+#view-monitor .mon-tools,
+#view-monitor .mon-note,
+#view-monitor .mon-foot{
+  overflow:hidden;
+  transition:opacity 160ms var(--mon-focus-ease),
+             max-height 160ms var(--mon-focus-ease),
+             margin 160ms var(--mon-focus-ease),
+             padding 160ms var(--mon-focus-ease);
+}
+#view-monitor .mon-head{max-height:120px;}
+#view-monitor .mon-tools{max-height:80px;}
+#view-monitor .mon-note{max-height:96px;}
+#view-monitor .mon-foot{max-height:160px;}
+
+#view-monitor.is-solo:not(.is-focusing):not(.is-wall) .mon-head,
+#view-monitor.is-solo:not(.is-focusing):not(.is-wall) .mon-tools,
+#view-monitor.is-solo:not(.is-focusing):not(.is-wall) .mon-note,
+#view-monitor.is-solo:not(.is-focusing):not(.is-wall) .mon-foot{
+  max-height:0;
+  margin-top:0;margin-bottom:0;
+  padding-top:0;padding-bottom:0;
+  opacity:0;
+  visibility:hidden;
+  transition:opacity 160ms var(--mon-focus-ease),
+             max-height 160ms var(--mon-focus-ease),
+             margin 160ms var(--mon-focus-ease),
+             padding 160ms var(--mon-focus-ease),
+             visibility 0s linear 160ms;
+}
+
+/* ---------- C2 · 进出 solo 时 .mon-wrap 不塌 ---------- */
+/* 视图从 fixed 回到文档流那一帧，min-height 由 100% 收回 0（而不是瞬间塌）：
+   页面高度不骤减，浏览器就不会把滚动位置钳一下。 */
+#view-monitor .mon-wrap{
+  min-height:0;
+  transition:min-height 160ms var(--mon-focus-ease);
+}
+#view-monitor.is-solo:not(.is-wall) .mon-wrap{min-height:100%;}
+
+/* ---------- B · 焦点（一大多小）几何：全部由类名给 ---------- */
+/* 小图数量 → 行数（横屏右列 / 墙内等分行数用；竖屏不用） */
+#view-monitor .mon-grid.is-focus.mon-thumbs-1{--mon-rows:1;}
+#view-monitor .mon-grid.is-focus.mon-thumbs-2{--mon-rows:2;}
+#view-monitor .mon-grid.is-focus.mon-thumbs-3{--mon-rows:3;}
+#view-monitor .mon-grid.is-focus.mon-thumbs-4{--mon-rows:4;}
+#view-monitor .mon-grid.is-focus.mon-thumbs-5{--mon-rows:5;}
+
+/* 竖屏基线（也是横屏 / 墙的兜底）：3 列，大格第一行跨全宽，全部 16:9 */
+#view-monitor:not(.is-solo) .mon-grid.is-focus:not(.is-solo){
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  grid-auto-rows:auto;
+  gap:8px;
+  align-content:start;
+}
+#view-monitor:not(.is-solo) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-main{
+  grid-column:1 / -1;
+  grid-row:1;
+  align-self:start;justify-self:stretch;
+  width:100%;height:auto;aspect-ratio:16/9;
+  border-radius:var(--r-sm);
+  background:#000;
+}
+#view-monitor:not(.is-solo) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-mini{
+  grid-column:auto;grid-row:auto;
+  align-self:start;
+  width:100%;height:auto;aspect-ratio:16/9;
+  border-radius:var(--r-sm);
+}
+/* 大格：默认铺满（cover）；「完整」时 contain + 纯黑，盒子仍是 16:9 */
+#view-monitor:not(.is-solo) .mon-grid.is-focus:not(.is-solo) > .mon-cell .mon-cell__video{
+  object-fit:cover;background:#000;
+}
+#view-monitor:not(.is-solo) .mon-grid.is-focus:not(.is-solo).is-fit-contain > .mon-cell .mon-cell__video{
+  object-fit:contain;background:#000;
+}
+/* 聚焦环 / 小图降级信息（沿用 8.0 观感） */
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main::after{
+  content:"";position:absolute;inset:0;z-index:5;
+  border-radius:inherit;pointer-events:none;
+  box-shadow:inset 0 0 0 1.5px var(--accent);
+}
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main .mon-cell__bar{display:none;}
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__bar,
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__del{display:none;}
+/* 8.4.1：大画面上的 ✕ 会被当成「退出全屏」，点了却删掉这一路 —— 聚焦态一律隐藏（退出聚焦后再删） */
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-main .mon-cell__del{display:none;}
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__st{font-size:11px;}
+#view-monitor .mon-grid.is-focus .mon-cell.is-focus-mini .mon-cell__ss{display:none;}
+
+/* 竖屏 focus（非墙）：栅格吃满可用高度（8.4.1）
+   立面 = 第一行大格 fill + 第二行缩略条固定高带；大格与缩略条之间只留 8、缩略条到 dock
+   之间是焦点条自己占的 44px 带，不会再出现半屏黑底。
+   --mon-focus-h：100dvh − 顶栏 64 − #main 底留白 104 − 焦点条带 44（84 底距 + 56 高 + 8 缝）。
+   大格默认 cover 铺满，.is-fit-contain 时 contain + 黑底；小图一律 cover、按行高填满。 */
+@media (orientation:portrait){
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo){
+    --mon-focus-h:calc(100dvh - 212px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));
+    --mon-strip-h:clamp(72px, 22%, 120px);
+    height:var(--mon-focus-h);
+    margin-bottom:0;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    grid-template-rows:minmax(0,1fr) var(--mon-strip-h);
+    align-content:stretch;
+    gap:8px;
+  }
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-main{
+    grid-column:1 / -1;
+    grid-row:1;
+    width:100%;height:100%;
+    aspect-ratio:auto;
+    align-self:stretch;
+  }
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-mini{
+    grid-column:auto;grid-row:auto;
+    width:100%;height:100%;
+    aspect-ratio:auto;
+    align-self:stretch;
+  }
+  /* 1 张缩略：跨满整行（不再留空格），高度带放宽到 ≤30%，仍保证大/小面积比 ≥2.2 */
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-1{
+    --mon-strip-h:clamp(72px, 28%, 196px);
+    grid-template-columns:minmax(0,1fr);
+  }
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-2{
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  /* 4/5 张：缩略条内部再分两排（两排合计 = --mon-strip-h） */
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-4,
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-5{
+    grid-template-rows:minmax(0,1fr) repeat(2,minmax(0,calc((var(--mon-strip-h) - 8px) / 2)));
+  }
+  /* 「完整」只作用于大格；缩略条是预览，一律 cover 填满（否则条里全是上下黑边） */
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).is-fit-contain > .mon-cell.is-focus-mini .mon-cell__video{
+    object-fit:cover;background:#000;
+  }
+}
+
+/* 横屏：2fr 1fr；整块按可用高度收口，大格左列 16:9 居中 */
+@media (orientation:landscape){
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo){
+    --mon-focus-h:calc(100dvh - 168px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));
+    width:min(100%, calc(var(--mon-focus-h) * 2.6667 + 8px));
+    height:var(--mon-focus-h);
+    margin-left:auto;margin-right:auto;
+    margin-bottom:0;   /* 别让 .mon-grid 的 16px 下留白把横屏页面顶出一点滚动 */
+    grid-template-columns:2fr 1fr;
+    grid-template-rows:repeat(var(--mon-rows,2),minmax(0,1fr));
+    align-content:stretch;
+  }
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-main{
+    grid-column:1;grid-row:1 / -1;
+    align-self:center;
+    max-height:100%;
+  }
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-mini{
+    grid-column:2;grid-row:auto;
+    align-self:start;
+  }
+  /* 3 张以上缩略：16:9 叠 5 张约 780px，必然高出 390px 横屏，
+     按行高填满（契约 §B 给的「或按行高填满」分支；1–2 张仍严格 16:9） */
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-3 > .mon-cell.is-focus-mini,
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-4 > .mon-cell.is-focus-mini,
+  #view-monitor:not(.is-solo):not(.is-wall) .mon-grid.is-focus:not(.is-solo).mon-thumbs-5 > .mon-cell.is-focus-mini{
+    height:100%;aspect-ratio:auto;
+  }
+}
+
+/* 墙内焦点（横屏）：左 2/3 吃满整列 + 右列等分；铺满 cover、完整 contain 居中留黑 */
+@media (orientation:landscape){
+  #view-monitor.is-wall:not(.is-solo) .mon-grid.is-focus:not(.is-solo){
+    flex:1 1 auto;min-height:0;
+    width:100%;height:100%;margin:0;
+    gap:8px;
+    grid-template-columns:2fr 1fr;
+    grid-template-rows:repeat(var(--mon-rows,2),minmax(0,1fr));
+    align-content:stretch;
+  }
+  #view-monitor.is-wall:not(.is-solo) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-main{
+    grid-column:1;grid-row:1 / -1;
+    align-self:stretch;justify-self:stretch;
+    width:100%;height:100%;max-height:none;aspect-ratio:auto;
+  }
+  #view-monitor.is-wall:not(.is-solo) .mon-grid.is-focus:not(.is-solo) > .mon-cell.is-focus-mini{
+    grid-column:2;grid-row:auto;
+    align-self:stretch;
+    width:100%;height:100%;aspect-ratio:auto;
+  }
+  #view-monitor.is-wall:not(.is-solo) .mon-grid.is-focus:not(.is-solo):not(.is-fit-contain) > .mon-cell .mon-cell__video{
+    object-fit:cover;background:#000;
+  }
+  #view-monitor.is-wall:not(.is-solo) .mon-grid.is-focus:not(.is-solo).is-fit-contain > .mon-cell .mon-cell__video{
+    object-fit:contain;background:#000;
+  }
+}
+
+/* ---------- A · 单路（solo）：16:9 舞台贴顶（8.6 重写） ---------- */
+/* 8.4 把视图拉成 fixed 满屏（top:0 / bottom:78），栅格 100% 高、格子也 100% 高，
+   video 用 contain 就只能在这个高盒子里垂直居中 → 1 路时成了「一条 16:9 横带飘在黑底正中」。
+   8.6 回到直播页的分层：视图仍是 fixed 层（盖住 sticky 顶栏 #top z20，z39），
+   但高度只由内容撑开（bottom:auto），.mon-wrap 回到文档流 → 栅格高度 auto、
+   格子 16:9、宽 100%、贴顶；390 宽下栅格 = 390×219.4，下面露页面底色。
+   互斥：全屏 (.is-mon-fs) 与焦点 (.is-focusing) 都不命中这一块。 */
+#view-monitor.is-solo:not(.is-wall):not(.is-focusing):not(.is-mon-fs){
+  position:fixed;
+  top:0;left:0;right:0;
+  bottom:auto;              /* 8.6：不再拉到 dock 上沿，高度由内容决定 */
+  height:auto;
+  z-index:39;
+  margin:0;padding:0;
+  background:#000;
+  overflow:hidden;
+  animation:none;   /* .is-entering 的 320ms scale/位移会让全屏画面四周露出一圈画布 */
+}
+#view-monitor.is-solo:not(.is-wall):not(.is-focusing):not(.is-mon-fs) .mon-wrap{
+  position:relative;        /* 8.6：回到文档流，给 fixed 层提供高度 */
+  inset:auto;
+  display:flex;flex-direction:column;
+  min-height:0;height:auto;
+  margin:0;
+  padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) 0 env(safe-area-inset-left,0px);
+}
+#view-monitor.is-solo:not(.is-wall):not(.is-focusing):not(.is-mon-fs) .mon-grid:not(.mon-skel){
+  flex:none;                /* 不再 1 1 auto 吃掉整屏高度 */
+  width:100%;height:auto;min-height:0;
+  margin:0;
+  gap:0;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto;
+  align-content:start;
+}
+#view-monitor.is-solo:not(.is-wall):not(.is-focusing):not(.is-mon-fs) .mon-grid:not(.mon-skel) > .mon-cell{
+  width:100%;
+  height:auto;
+  aspect-ratio:16/9;        /* 舞台本体：宽 390 → 高 219.4 */
+  border-radius:0;          /* 贴屏：圆角留白会让「全屏」差一口气 */
+  box-shadow:none;
+  align-self:start;justify-self:stretch;   /* 贴顶，不垂直居中 */
+}
+/* 视频：默认铺满 = cover（16:9 舞台里不裁切、也没有上下黑边）；「完整」= contain + 纯黑 */
+#view-monitor.is-solo:not(.is-wall):not(.is-mon-fs) .mon-grid:not(.mon-skel) > .mon-cell .mon-cell__video{
+  object-fit:cover;background:#000;
+}
+#view-monitor.is-solo:not(.is-wall):not(.is-mon-fs) .mon-grid:not(.mon-skel).is-fit-contain > .mon-cell .mon-cell__video{
+  object-fit:contain;background:#000;
+}
+/* solo 下名称/标题交给底部浮层焦点条，瓦片自己的底部信息条会跟它叠成两条名字 */
+#view-monitor.is-solo .mon-grid > .mon-cell .mon-cell__bar{display:none;}
+/* 安全：solo 右上角的 ✕ 容易被当成「退出全屏」，点了却删掉唯一一路 —— 直接收掉，
+   solo 的浮层只留焦点条（声音键）。删格请回 grid / 墙内工具条操作。 */
+#view-monitor.is-solo .mon-cell__del{display:none;}
+
+/* 墙模式 solo：墙本身已是 fixed 全屏，这里只去掉 4px 内缩与 gap，格子贴边 */
+#view-monitor.is-wall.is-solo:not(.is-focusing) .mon-wrap{
+  padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px)
+          env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);
+}
+#view-monitor.is-wall.is-solo:not(.is-focusing) .mon-grid:not(.mon-skel){
+  flex:1 1 auto;
+  width:100%;height:100%;margin:0;
+  gap:0;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr);
+  align-content:stretch;
+}
+#view-monitor.is-wall.is-solo:not(.is-focusing) .mon-grid:not(.mon-skel) > .mon-cell{
+  width:100%;height:100%;
+  aspect-ratio:auto;
+  border-radius:0;box-shadow:none;
+  align-self:stretch;justify-self:stretch;
+}
+
+/* ---------- A2 · solo 的「加一路」浮层胶囊（8.4.2） ---------- */
+/* solo 下页头/工具条按契约收起，但只剩 1 路时还得能加台：把 .mon-head 从「高度收起」
+   改成只留 .mon-add 的固定浮层（右上角），标题区隐藏。视觉与焦点条同一套：
+   深色半透明底 + 1px 描边 + 999 圆角 + 44 高（命中区不缩）。
+   位置在顶部，和底部焦点条互不遮挡；z-index 46 在视图自己的 39 上下文里压过焦点条 44。
+   特异性：与上面「solo 收起页头」那条同为 (1,4,0)，本块在文件末尾，按顺序生效。
+    8.6：补 :not(.is-mon-fs) —— 全屏里不许再浮出这颗胶囊（全屏是纯画面）。 */
+#view-monitor.is-solo:not(.is-focusing):not(.is-wall):not(.is-mon-fs) .mon-head{
+  display:flex;align-items:center;
+  position:fixed;
+  top:calc(8px + env(safe-area-inset-top,0px));
+  right:12px;left:auto;
+  height:auto;max-height:none;
+  margin:0;padding:0;
+  opacity:1;visibility:visible;
+  pointer-events:none;
+  z-index:46;
+  transition:none;
+}
+/* 墙顶 .mon-wallbar 本身就有「加一路」，墙里 solo 不再重复给浮层胶囊（入口不许重复） */
+#view-monitor.is-wall.is-solo:not(.is-focusing) .mon-head{
+  display:none !important;
+}
+#view-monitor.is-solo .mon-head__main{display:none;}
+#view-monitor.is-solo .mon-head .mon-add{
+  pointer-events:auto;
+  height:44px;padding:0 16px;
+  border-radius:var(--r-pill);
+  border:1px solid rgba(255,255,255,.16);
+  background:rgba(12,13,15,.85);
+  color:#fff;
+  font-size:13px;font-weight:600;letter-spacing:-.01em;
+  box-shadow:0 10px 30px rgba(0,0,0,.42);
+}
+/* 子节点不吃命中：elementFromPoint(中心) 落回 <button> 本身，点击行为不变 */
+#view-monitor.is-solo .mon-head .mon-add > span{pointer-events:none;}
+
+/* ============================================================
+   8.6 · 真全屏（.is-mon-fs） + 焦点条贴底
+   ------------------------------------------------------------------
+   类名（契约 §A，全部由 43-monitor.js 挂，CSS 不自己发明）：
+     视图：#view-monitor.is-mon-fs   页面：body.mon-fs
+   互斥（契约 §A.4）：
+     · 8.4 的 solo 几何全部带 :not(.is-mon-fs)（见上面 A 段）；
+     · 8.4 的焦点几何靠 .is-focus 区分，全屏里「多路」仍沿用它的
+       .is-focus + .mon-thumbs-N 行列结构，只换高度来源（见 C 段）；
+     · 本段一律 .is-mon-fs 前缀，不会在普通栅格 / 墙里命中。
+   特异性：本段统一用 #view-monitor + #mon-grid 两个 id（(2,x,0)），
+   稳压 8.4 里带 3~4 个 :not() 的单 id 规则 —— 不靠 !important、不靠文件顺序。
+   ============================================================ */
+
+/* ---------- A · 容器：铺满视口、纯黑，压住 dock(40) 与顶栏(20) ---------- */
+#view-monitor.is-mon-fs{
+  position:fixed;inset:0;z-index:60;
+  margin:0;padding:0;
+  background:#000;color:#fff;
+  overflow:hidden;overscroll-behavior:none;
+}
+#view-monitor.is-mon-fs .mon-wrap{
+  position:absolute;inset:0;
+  display:flex;flex-direction:column;
+  min-height:0;max-width:none;margin:0;
+  /* 全屏是原生 immersive：系统栏已由桥 setFullscreen 收掉，安全区交给原生，
+     所以这里 padding 归零，#mon-grid 才能正好是 100vw × 100vh。 */
+  padding:0;
+}
+
+/* ---------- B · 全屏里不要页头 / 工具条 / 说明 / dock / 顶栏 ---------- */
+/* 视图自己 z60 已经盖住它们；这里照契约再 display:none，顺带把它们踢出 tab 序列。 */
+body.mon-fs .top,
+body.mon-fs #dock,
+body.mon-fs #view-monitor .mon-head,
+body.mon-fs #view-monitor .mon-tools,
+body.mon-fs #view-monitor .mon-foot,
+body.mon-fs #view-monitor .mon-note{display:none;}
+
+/* ---------- C · 栅格：正好 100vw × 100vh ---------- */
+#view-monitor.is-mon-fs #mon-grid{
+  flex:1 1 auto;
+  width:100vw;
+  height:100vh;
+  height:100dvh;
+  min-width:0;min-height:0;
+  margin:0;
+  gap:0;
+  /* 多路（非焦点）时自动行均分整屏：2 路 1 行、4 路 2 行、5–6 路 2 行…… */
+  grid-auto-rows:minmax(0,1fr);
+  align-content:stretch;
+  /* 进出全屏不做 200ms 的 gap 过渡：那一帧是整屏 layout 动画，必掉帧 */
+  transition:none;
+}
+/* 单格 / 大格吃满：aspect-ratio:auto、无圆角、无投影（合成层最省） */
+#view-monitor.is-mon-fs #mon-grid > .mon-cell{
+  width:100%;height:100%;
+  aspect-ratio:auto;
+  border-radius:0;
+  box-shadow:none;
+  align-self:stretch;justify-self:stretch;
+}
+/* 视频：默认铺满 cover；「完整」时 contain 居中（缩略条仍 cover，不然条里全是黑边） */
+#view-monitor.is-mon-fs #mon-grid > .mon-cell .mon-cell__video{
+  object-fit:cover;background:#000;
+}
+#view-monitor.is-mon-fs #mon-grid.is-fit-contain > .mon-cell .mon-cell__video{
+  object-fit:contain;background:#000;
+}
+#view-monitor.is-mon-fs #mon-grid.is-fit-contain > .mon-cell.is-focus-mini .mon-cell__video{
+  object-fit:cover;background:#000;
+}
+/* 全屏里画面不再纵向滚动（8.6 之前非墙格子是 touch-action:pan-y，会把整页带着滚） */
+#view-monitor.is-mon-fs .mon-cell,
+#view-monitor.is-mon-fs .mon-cell__hit{touch-action:none;}
+
+/* ---------- D · 全屏 + 多路焦点：沿用 8.4 行列，只换高度来源 ---------- */
+/* 8.4 的 .is-focus 几何（列数 / 行数 / main 与 mini 的格子占位）原样生效：
+   mon-thumbs-N 给 --mon-rows，竖屏是「大格 1fr + 缩略条」两行，横屏是 2fr 1fr 两列。
+   全屏只需要换两件事（宽度/高度已经由 C 段那两个 id 拿下了）：
+     ① 高度来源：8.4 是 100dvh − 212/168，全屏就是整屏（--mon-focus-h 供 8.4 的 calc 兜底）；
+     ② 缩略条高度：clamp(64px,18%,110px)（契约 §B.2），大格吃掉剩下的部分。 */
+#view-monitor.is-mon-fs #mon-grid.is-focus{
+  --mon-focus-h:100dvh;
+  --mon-strip-h:clamp(64px, 18%, 110px);
+  gap:8px;   /* 焦点态保留 8 的缝，缩略条和 8.4 的 (--mon-strip-h − 8) / 2 公式对得上 */
+}
+
+/* ---------- E · 焦点条：全屏贴底 ---------- */
+/* 8.4 的 84px 是给悬浮 dock 让位的；全屏没有 dock，贴到 16 + 安全区。 */
+#view-monitor.is-mon-fs .mon-focusbar{
+  bottom:calc(16px + env(safe-area-inset-bottom,0px));
+}
+
+/* 8.6.1：solo 竖屏把焦点条贴到舞台下沿（不再飘在屏幕最底，中间空一大片） */
+@media (orientation:portrait){
+  #view-monitor.is-solo:not(.is-wall):not(.is-focusing):not(.is-mon-fs) .mon-focusbar{
+    top:calc(56.25vw + env(safe-area-inset-top,0px) + 12px);
+    bottom:auto;
+  }
 }
 /* ============================================================
    css/40-playlist.css · 歌单视图（library）

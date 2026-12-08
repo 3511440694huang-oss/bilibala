@@ -253,11 +253,12 @@ class PlaybackService : MediaSessionService() {
             ACTION_STOP -> { player?.stop(); abandonFocus(); stopForeground(true); stopSelf(); return START_NOT_STICKY }
             ACTION_PLAY -> {
                 val url = intent.getStringExtra("url") ?: ""
+                val audio = intent.getStringExtra("audioUrl") ?: ""
                 val title = intent.getStringExtra("title") ?: "哔哩吧啦"
                 val pos = intent.getLongExtra("positionMs", 0)
                 val cover = intent.getStringExtra("cover") ?: ""
                 val key = intent.getStringExtra("key") ?: ""
-                if (url.isNotEmpty()) playDirect(title, url, pos, cover, key)
+                if (url.isNotEmpty()) playDirect(title, url, audio, pos, cover, key)
             }
             // 其它情况（尤其是 START_STICKY 被系统重启时 intent 为 null）什么都别做。
             // 以前这里会按 /api/now 每 5 秒自己切一期 —— 页面显示的是用户
@@ -267,7 +268,13 @@ class PlaybackService : MediaSessionService() {
         return START_STICKY
     }
 
-    private fun playDirect(title: String, url: String, pos: Long, cover: String = "", key: String = "") {
+    /**
+     * @param audioUrl DASH 的声音轨（/api/playurl 的 audio）。非空时只放它 ——
+     *   画面归网页的 <video>，这台播放器本来就关掉了视频轨，没必要顺着视频流把
+     *   几百 MB 的画面再下一遍。空串 = 合流 MP4（直播/降级路径），照旧。
+     */
+    private fun playDirect(title: String, url: String, audioUrl: String, pos: Long,
+                           cover: String = "", key: String = "") {
         val p = player ?: return
         // 开播前后各要一次焦点：拿不到也照放（本地电台），但拿到了才能在
         // 「来电短暂打断」结束后靠 AUDIOFOCUS_GAIN 自己接上。
@@ -275,7 +282,7 @@ class PlaybackService : MediaSessionService() {
         val meta = MediaMetadata.Builder().setTitle(title).setArtist("24H 电台")
         // 封面可选：直播/旧调用没有封面，空串不能塞给 Uri.parse（会得到协议为空的怪 Uri）
         if (cover.isNotEmpty()) meta.setArtworkUri(Uri.parse(cover))
-        val item = MediaItem.Builder().setUri(url)
+        val item = MediaItem.Builder().setUri(if (audioUrl.isNotEmpty()) audioUrl else url)
             .setMediaId(key)          // mediaId = bvid|cid：页面可以读回来核对「放的是不是同一期」
             .setMediaMetadata(meta.build())
             .build()

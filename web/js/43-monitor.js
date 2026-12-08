@@ -5,8 +5,23 @@
    · 焦点 = 一大多小（同一 <video>，FLIP；焦点 qn=10000，缩略 qn=150）
    · 长按 300ms 拖动排序（其余瓦片 FLIP 让位，顺序写 mon_order）
    · 墙「铺满 / 完整」切换（#mon-fit，mon_fit 落盘，默认铺满）
-   · 瓦片手势：单击开声（多路永远只有一路出声）/ 双击放大 / 长按拖动
+   · 瓦片手势（8.0 旧口径）：单击开声 / 双击放大 / 长按拖动（8.4 已改，见下）
    · 自动排版按路数 + 方向选网格（FLIP 260ms）
+   8.4：
+   · 模式机 applyMode()：solo（只剩一路，铺满像直播页）/ focus（点谁谁最大）/ grid
+   · 单击立即放大并出声（只剩一路时单击 = 开关这一路的声音）；已放大时
+     单击小图换焦点（声音跟着走）、单击大格切它自己的声音、双击大格退出放大
+   · 长按拖动排序只在栅格模式可用；几何全归 CSS（is-solo / is-focus / mon-thumbs-N）
+   8.5：
+   · 进/退监控墙联动系统栏（RR.sysbar.hide/show('wall')）：墙里藏状态栏 + 小白条，
+     退墙、离开监控页一律恢复；播放器/直播的 setFullscreen 不叠 setImmersive
+   8.6：
+   · 真全屏 st.fs / enterMonitorFs / exitMonitorFs：RR.sysbar('monfs') + 桥 setOrientation
+     + setFullscreen；入口 = 焦点条 #mon-focus-fs 与「双击画面」，全屏中单击只显隐 chrome；
+     挂 window.__rrExitFs（原生返回键先问它），离开页面还原成挂之前的钩子
+   · 画质分级 qnFor：solo / 全屏主画面原画 10000，≥3 路墙上焦点 400、小图 150（≤2 路 250），
+     仍然只走 scheduleQn 的「qn 变了才重连」
+   · FLIP 动画期间给 #mon-grid 加 is-flipping（CSS 只在这段时间开 will-change）
    既有：自动补台 / 手输房间 / mon_skip 24h / 看门狗 2s·8s·退避·第 4 次判死
    · 离开页面销毁全部 player；监控默认静音，只有用户开声才抢音源
    ============================================================ */
@@ -29,13 +44,16 @@
 
   var THUMB_QN = 250;          /* 走本机中转时的默认档：和直播页一致（B 站常忽略 qn，150 反而可能拿到异常流） */
   var FOCUS_QN = 10000;        /* 焦点瓦片：高码率 */
+  var QN_WALL_FOCUS = 400;     /* 8.6：≥3 路的墙，焦点格降蓝光；不让 6 路一起解 1080p60（卡顿根因） */
+  var QN_WALL_THUMB = 150;     /* 8.6：≥3 路的墙，小图降到流畅；≤2 路仍用 THUMB_QN */
   var QN_SETTLE = 320;         /* 焦点切换后延迟重连，避免来回抖动 */
+  var BAR_HIDE_MS = 4000;      /* 焦点条自动隐藏：最后一次操作之后 4s */
   var HOLD_MS = 300;           /* 长按进入拖动 */
   var MOVE_SLOP = 8;           /* 长按前移动多少像素就放弃拖动（交给页面滚动/点击） */
   var DOUBLE_MS = 320;         /* 两次单击间隔小于它算双击 */
   var DOUBLE_SLOP = 24;        /* 双击两次落点允许的位移 */
   var SETTLE_MS = 220;         /* 松手落位 */
-  var FOCUS_MS = 320;          /* 焦点 FLIP */
+  var FOCUS_MS = 380;          /* 焦点 / 进出 solo 的 FLIP */
   var FLIP_MS = 260;           /* 自动排版 FLIP */
   var WALL_IDLE = 3500;        /* 墙内顶栏淡出 */
 
@@ -62,7 +80,11 @@
     wall: false,
     wallManual: null,
     wallTimer: 0,
-    drag: null
+    fs: false,                 /* 8.6 全屏：和 st.wall 独立（墙是排版，全屏是铺满 + 藏系统栏/页头） */
+    flipTimer: 0,              /* is-flipping 的收尾定时器：只留一个，重复调用先清旧的 */
+    drag: null,
+    barTimer: 0,               /* 焦点条自动隐藏定时器 */
+    barMode: ''                /* 上次 applyMode 判出的模式：只有「进入」focus/solo 才重新计时 */
   };
 
   var el = {};
@@ -70,6 +92,8 @@
   var mq = null;
   var wallWakeAt = 0;
   var tap = { c: null, at: 0, x: 0, y: 0, timer: 0 };   /* 单击/双击判定 */
+  var fsHook = null;           /* 8.6：挂上的 window.__rrExitFs（先存旧值，离开页面还原） */
+  var fsHookPrev = null;
 
   function $(sel, root) { return RR.$(sel, root); }
   function nowMs() { return Date.now(); }
@@ -223,11 +247,12 @@
     c.nameEl.textContent = isCur ? (desc.name + ' · 当前') : desc.name;
     c.titleEl.textContent = desc.title || (c.state === 'offline' ? '没在播' : '');
     c.titleEl.hidden = !c.titleEl.textContent;
-    /* 手势说明写进 aria：单击开声、双击放大、长按拖动排序 */
-    c.hitEl.setAttribute('aria-label', desc.name + ' · 单击开声，双击放大，长按拖动排序');
+    /* 手势说明写进 aria，具体口径由 applyMode 按当前模式再刷一次：
+       栅格「单击放大并出声」/ 只剩一路「单击开关声音」/ 大格「单击切声音、双击退出」 */
+    c.hitEl.setAttribute('aria-label', hitAria(c, false, false));
     c.delEl.setAttribute('aria-label', '移除 ' + desc.name);
     c.el.setAttribute('aria-label', desc.name + (isCur ? '（当前主播）' : '') + ' 的直播画面');
-    if (st.focus === c) syncFocusInfo();
+    if (st.focus === c || (!st.focus && liveCount() === 1)) syncFocusInfo();
   }
 
   /* ---------- 格子的建立 ---------- */
@@ -427,8 +452,15 @@
   /* ---------- 增量 reconcile：不动其它格 ---------- */
   function reconcile() {
     if (!el.grid) return;
-    if (st.focus) { syncUI(); return; }
+    if (st.focus) {
+      /* 聚焦态不重建格子（保住正在播的那一路）；只剩一路时兜底回栅格 */
+      if (liveCount() < 2) closeFocus(true);
+      syncUI();
+      applyMode();
+      return;
+    }
 
+    var had = liveCount();               /* 0 → 1 是首次上屏，不给 FLIP，免得和 .is-in 打架 */
     var want = desiredRooms();
     var wanted = {};
     want.forEach(function (d) { wanted[d.room] = 1; });
@@ -444,6 +476,8 @@
         st.cells[d.room] = c;
         el.grid.appendChild(c.el);
         updateDesc(c, d);
+        /* 建格时就按当前模式定档：solo 的首帧直接是原画，省掉一次 250→10000 的重连 */
+        c.qn = qnFor(c);
         if (st.alive) attach(c, false);
         c.el.classList.add('is-in');
       } else {
@@ -453,6 +487,8 @@
 
     reorderDom(want.map(function (d) { return d.room; }));
     syncUI();
+    if (st.focus && liveCount() < 2) closeFocus(true);   /* 删到只剩一路：兜底 */
+    applyModeAnimated(had ? FOCUS_MS : 0);              /* 进/出 solo 也给一次 FLIP */
   }
 
   function dropCell(c) {
@@ -470,17 +506,31 @@
     c.el.classList.add('is-out');
     c.el.style.pointerEvents = 'none';
     var node = c.el;
+    if (liveCount() <= 1) {
+      /* 进入 solo：退场的格子还占着栅格槽会把「铺满」挤歪，直接摘掉 */
+      if (node.parentNode) node.parentNode.removeChild(node);
+      return;
+    }
     setTimeout(function () {
       if (node.parentNode) node.parentNode.removeChild(node);
     }, 240);
   }
 
-  /* ---------- 取 stream 信息（60s 缓存） ---------- */
-  function infoFor(room) {
-    var hit = st.info[room];
+  /* ---------- 取 stream 信息（60s 缓存，按 qn 分档） ---------- */
+  /* 缓存键必须带 qn：焦点格 10000 / 小图 250 是两个不同的 playinfo（flv 地址就不同），
+     共用一个 room 键会让焦点格一直吃到 250 的旧数据 */
+  function infoKey(room, qn) {
+    return room + '@' + (qn == null ? THUMB_QN : qn);
+  }
+
+  function infoFor(room, qn) {
+    var want = qn == null ? THUMB_QN : qn;
+    var key = infoKey(room, want);
+    var hit = st.info[key];
     if (hit && nowMs() - hit.at < INFO_TTL) return Promise.resolve(hit.data);
-    return RR.api('/api/live/playinfo?room=' + encodeURIComponent(room)).then(function (d) {
-      st.info[room] = { at: nowMs(), data: d };
+    return RR.api('/api/live/playinfo?room=' + encodeURIComponent(room) +
+      '&qn=' + encodeURIComponent(want)).then(function (d) {
+      st.info[key] = { at: nowMs(), data: d };
       return d;
     });
   }
@@ -497,7 +547,10 @@
       return;
     }
     var token = ++c.token;
-    if (fresh) delete st.info[c.room];
+    /* 这一路该用哪一档：焦点 10000 / 小图 250。
+       playinfo 的缓存与请求都按 qn 分档，fresh 也只删自己这一档 */
+    var wantQn = c.qn || THUMB_QN;
+    if (fresh) delete st.info[infoKey(c.room, wantQn)];
     clearTimeout(c.restartTimer);
     clearTimeout(c.silentTimer);
     c.restartTimer = 0;
@@ -505,7 +558,7 @@
     c.progressAt = nowMs();
     if (!silent) setState(c, 'loading', nameOf(c) + ' · 拉流中', '房间 ' + c.room + ' 正在连到直播间');
 
-    infoFor(c.room).then(function (d) {
+    infoFor(c.room, wantQn).then(function (d) {
       if (token !== c.token || !st.alive) return;
       if (!d || d.living === false) {
         setState(c, 'offline', nameOf(c) + ' · 没在播', '房间 ' + c.room + ' 暂时没开播');
@@ -532,7 +585,7 @@
         flvQn: d.flv_qn != null ? +d.flv_qn : 0,
         kind: d.kind || 'flv'
       });
-      startStream(c, d, token);
+      startStream(c, d, token, wantQn);
     }).catch(function (e) {
       if (token !== c.token || !st.alive) return;
       if (e && (e.status === 404 || e.status === 400)) {
@@ -543,10 +596,14 @@
     });
   }
 
-  function startStream(c, info, token) {
+  function startStream(c, info, token, wantQn) {
     destroyPlayer(c, true);
     var video = c.video;
-    var qn = c.qn == null ? THUMB_QN : c.qn;
+    /* wantQn 是 attach 里 infoFor 的同一档，保证「请求的 qn = 真正拉的流」，
+       避免 info 在飞行途中焦点又变了导致地址和标注对不上 */
+    var qn = wantQn == null ? (c.qn || THUMB_QN) : wantQn;
+    c.reqQn = qn;                             /* 这一路正在用的档位，scheduleQn 只比它对不对得上 */
+    if (c.el) c.el.dataset.qn = String(qn);   /* 探针断言用：solo/全屏 10000、≥3 路焦点 400、小图 150/250，别删 */
     /* 直连优先：后端 playinfo 验过的 FLV 直连地址；没有/挂了才降级本机中转 */
     var direct = (!c.noDirect && c.desc && c.desc.flv) || '';
     var url = direct || streamUrl(c.room, qn);
@@ -642,6 +699,24 @@
     c.progressAt = 0;
   }
 
+  /* ============================================================
+     画质分级（8.6 治卡顿）
+     · solo（只剩一路，铺满整屏）/ 全屏里的主画面：原画 10000
+     · 焦点格在 ≥3 路的墙上：蓝光 400（6 路 1080p60 一起解就是卡顿根因）
+     · 小图：≥3 路 150，≤2 路 250（250 是走本机中转的老口径，B 站对 150 偶发异常流）
+     只写 c.qn，真正的重连仍由 scheduleQn 比对 reqQn 决定：档位没变不重连。
+     ============================================================ */
+  function qnFor(c, n) {
+    if (!c) return THUMB_QN;
+    if (n == null) n = liveCount();
+    if (n <= 1) return FOCUS_QN;                    /* solo：唯一一路铺满整屏 */
+    if (st.focus === c) {
+      if (st.fs) return FOCUS_QN;                   /* 全屏：主画面按原画 */
+      return n >= 3 ? QN_WALL_FOCUS : FOCUS_QN;     /* 3 路以上降蓝光；2 路不值得降 */
+    }
+    return n >= 3 ? QN_WALL_THUMB : THUMB_QN;       /* 小图 */
+  }
+
   /* 焦点 / 缩略切换时按需重连：qn 没变就不动流，避免抖动 */
   function scheduleQn(c) {
     if (!c) return;
@@ -649,8 +724,9 @@
     c.qnTimer = setTimeout(function () {
       c.qnTimer = 0;
       if (!st.alive || !c.el) return;
-      if (c.viaDirect) return;                 /* 直连只有一档，不因焦点来回重连 */
-      if (c.qn == null || c.qn === c.streamQn) return;
+      /* 焦点升档（10000）/ 退出降档（250）都从这儿重连：
+         以前直连这一路在这里直接早退，焦点格永远停在 250，升不上去 */
+      if (c.qn == null || c.qn === c.reqQn) return;
       if (c.state === 'dead' || c.state === 'offline' || c.state === 'paused') return;
       clearTimeout(c.restartTimer);
       clearTimeout(c.silentTimer);
@@ -715,7 +791,7 @@
     c.token++;
     c.noDirect = false;
     c.viaDirect = false;
-    c.qn = st.focus === c ? FOCUS_QN : THUMB_QN;
+    c.qn = qnFor(c);
     attach(c, true);
   }
 
@@ -882,7 +958,8 @@
           auto: true,
           stationId: (r.s && (r.s.id != null ? r.s.id : r.s.mid)) || ''
         });
-        st.info[room] = { at: nowMs(), data: d };
+        /* discover 的 playinfo 没带 qn（后端默认档 250），按 250 这一档缓存 */
+        st.info[infoKey(room, THUMB_QN)] = { at: nowMs(), data: d };
       });
 
       if (f.ok) {
@@ -961,16 +1038,24 @@
     c.restartTimer = 0;
     c.qnTimer = 0;
     delete st.cells[room];
+    /* 兜底：删完只剩一路时不再留焦点（退出聚焦并全静音），和 reconcile 的兜底同一条路 */
+    if (st.focus && liveCount() < 2) closeFocus(true);
     destroyPlayer(c, false);
     c.el.classList.add('is-out');
     c.el.style.pointerEvents = 'none';
     var node = c.el;
+    if (liveCount() <= 1) {
+      /* 删到只剩一路（或删空）：立刻摘掉退场格，否则它还占栅格槽，把 solo 的铺满挤歪 */
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
     setTimeout(function () {
       if (node.parentNode) node.parentNode.removeChild(node);
       if (st.alive) reconcile();
       syncUI();
     }, 260);
+    /* 删焦点格时 closeFocus(true) 已经改过类；删小图 / 删到只剩一路这里再校准一次 */
     syncUI();
+    applyModeAnimated(FOCUS_MS);
     RR.toast((wasManual ? '移除 ' : '移除了 ') + name);
   }
 
@@ -1186,11 +1271,20 @@
     });
   }
 
+  /* 8.6 降载：is-flipping 只在动画这段时间挂上（CSS 侧据此才给 .mon-cell 开
+     will-change:transform）。定时器只有一个：重复进动画先清旧的，异常路径也靠它兜底撤类。 */
   function flipLayout(fn, dur) {
     if (!el.grid || (st.drag && st.drag.active)) { fn(); return; }
+    var d = dur || FLIP_MS;
     var recs = snapshotCells(null);
+    el.grid.classList.add('is-flipping');
+    clearTimeout(st.flipTimer);
+    st.flipTimer = setTimeout(function () {
+      st.flipTimer = 0;
+      if (el.grid) el.grid.classList.remove('is-flipping');
+    }, d + 60);
     fn();
-    playFlip(recs, dur);
+    playFlip(recs, d);
   }
 
   function layoutRect(node) {
@@ -1203,82 +1297,191 @@
     return r;
   }
 
-  /* ---------- 焦点：一大多小 ---------- */
-  function applyFocusClasses() {
-    if (!el.grid) return;
-    var thumbs = 0;
+  /* ============================================================
+     模式机：solo / focus / grid —— 改类只走 applyMode()
+     · solo  = 存活格子 1 路：视图 + 栅格都挂 is-solo，画面铺满像直播页
+     · focus = 2 路以上且 st.focus 非空：大格 is-focus-main，其余 is-focus-mini
+     · grid  = 其余：旧排版（mon-lay-* / mon-count-* / is-wall）
+     几何全归 CSS：这里只切 is-solo / is-focus / mon-thumbs-N，不写内联 grid-template
+     ============================================================ */
+  var THUMB_KEYS = ['mon-thumbs-1', 'mon-thumbs-2', 'mon-thumbs-3', 'mon-thumbs-4', 'mon-thumbs-5'];
+
+  /* 存活格子：还在 st.cells 里、元素仍挂在 DOM 上、没在退场 */
+  function liveCells() {
+    var out = [];
     Object.keys(st.cells).forEach(function (room) {
       var c = st.cells[room];
-      var main = !!st.focus && st.focus === c;
-      c.el.classList.toggle('is-focus-main', main);
-      c.el.classList.toggle('is-focus-mini', !!st.focus && !main);
-      if (st.focus && !main) thumbs++;
+      if (!c || !c.el || !c.el.parentNode) return;
+      if (c.el.classList.contains('is-out')) return;
+      out.push(c);
     });
-    var on = !!st.focus;
-    el.grid.classList.toggle('is-focus', on);
-    if (el.view) el.view.classList.toggle('is-focusing', on);
-    if (on) {
-      if (thumbs === 0) {
-        el.grid.style.gridTemplateColumns = 'minmax(0,1fr)';
-        el.grid.style.gridTemplateRows = 'minmax(0,1fr)';
-      } else if (isLandscape()) {
-        el.grid.style.gridTemplateColumns = '2fr 1fr';
-        el.grid.style.gridTemplateRows = 'repeat(' + thumbs + ', minmax(0, 1fr))';
-      } else {
-        var cols = Math.min(3, thumbs);
-        el.grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
-        el.grid.style.gridTemplateRows = 'auto';
-      }
-    } else {
-      el.grid.style.gridTemplateColumns = '';
-      el.grid.style.gridTemplateRows = '';
-    }
+    return out;
+  }
+  function liveCount() { return liveCells().length; }
+
+  /* 焦点条 / 喇叭按钮要操作的那一路：focus 优先，其次是 solo 的唯一一路 */
+  function modeCell() {
+    if (st.focus) return st.focus;
+    var list = liveCells();
+    return list.length === 1 ? list[0] : null;
   }
 
+  /* 单击说明：三种模式的文案口径（和 index.html 的 #mon-foot 一致） */
+  function hitAria(c, main, solo) {
+    var nm = (c && c.desc && c.desc.name) || nameOf(c);
+    if (st.fs) return nm + ' · 单击显示/隐藏控制条，双击退出全屏';
+    if (main) return nm + ' · 单击切声音，双击退出放大';
+    if (solo) return nm + ' · 单击开关声音，双击全屏，长按拖动排序';
+    return nm + ' · 单击放大并出声，双击退出放大，长按拖动排序';
+  }
+
+  /* ---------- 焦点条自动隐藏 ----------
+     交互语义不变：点大格切自己声音、点小图换焦点、双击大格退出，
+     只是任何一次操作都顺带把条唤回来；4s 没动静再收起。
+     隐藏仍靠 [hidden]（css 里那段 220ms 淡出），这里只切属性。 */
+  function clearFocusBarTimer() {
+    clearTimeout(st.barTimer);
+    st.barTimer = 0;
+  }
+
+  function hideFocusBar() {
+    clearFocusBarTimer();
+    if (el.focusBar) el.focusBar.hidden = true;
+  }
+
+  function wakeFocusBar() {
+    if (!el.focusBar) return;
+    clearTimeout(st.barTimer);
+    el.focusBar.hidden = false;
+    st.barTimer = setTimeout(function () {
+      st.barTimer = 0;
+      if (!st.alive || !el.focusBar) return;
+      if (!(st.focus || liveCount() === 1)) return;         /* 已经回栅格：不再冒出来 */
+      if (st.drag && st.drag.active) { wakeFocusBar(); return; }  /* 拖动中先不打扰 */
+      el.focusBar.hidden = true;
+    }, BAR_HIDE_MS);
+  }
+
+  /* 条上的声音 / 收起键被按到时重新计时；但「收起」已经先退出焦点了，别再唤醒 */
+  function barInteraction() {
+    if (!st.alive) return;
+    if (tap.timer) resetTap();              /* 条上的操作优先：别让半截的单击在 320ms 后补一刀 */
+    if (!(st.focus || liveCount() === 1)) return;
+    wakeFocusBar();
+  }
+
+  function applyMode() {
+    if (!el.grid) return;
+    var list = liveCells();
+    var count = list.length;
+    /* 只剩一路就是 solo；焦点格已经不在了也让焦点归零（画面自动铺满，声音保持原状） */
+    if (st.focus && (count < 2 || list.indexOf(st.focus) < 0)) st.focus = null;
+    var solo = count === 1;
+    var focused = count >= 2 && !!st.focus;
+    var main = focused ? st.focus : null;
+
+    list.forEach(function (c) {
+      var isMain = !!main && c === main;
+      c.el.classList.toggle('is-focus-main', isMain);
+      c.el.classList.toggle('is-focus-mini', !!main && !isMain);
+      if (c.hitEl) c.hitEl.setAttribute('aria-label', hitAria(c, isMain, solo));
+    });
+
+    /* 8.6 档位跟着模式走：进/出 solo、进/出全屏、路数跨过 3 路都在这里对齐。
+       只写 c.qn，重连交给 scheduleQn（它只比 reqQn，档位没变就不动流） */
+    list.forEach(function (c) {
+      if (c.qn === 0) return;               /* 0 = 失败后落回服务端默认档，别硬拽回高码率 */
+      var want = qnFor(c, count);
+      if (c.qn === want) return;
+      c.qn = want;
+      scheduleQn(c);
+    });
+
+    el.grid.classList.toggle('is-solo', solo);
+    el.grid.classList.toggle('is-focus', focused);
+    if (el.view) {
+      el.view.classList.toggle('is-solo', solo);
+      el.view.classList.toggle('is-focusing', focused);
+    }
+
+    /* 小图数量交给 CSS：count-1，其余类名一律清掉 */
+    var thumbs = count >= 2 ? Math.min(THUMB_KEYS.length, count - 1) : 0;
+    THUMB_KEYS.forEach(function (k, i) {
+      el.grid.classList.toggle(k, thumbs === (i + 1));
+    });
+
+    /* 焦点条：focus / solo 都是浮层；solo 下没有「收起放大」可点。
+       进入 focus/solo 时唤醒并开始 4s 计时；回栅格立刻收起、清掉定时器。
+       注意只有「进入」才重新计时，applyMode 在 FLIP 结束时还会再跑一次，不能把计时拖长 */
+    var barMode = focused ? 'focus' : (solo ? 'solo' : 'grid');
+    if (barMode === 'grid') hideFocusBar();
+    else if (st.barMode !== barMode) wakeFocusBar();
+    st.barMode = barMode;
+    /* 全屏里「收起放大」没意义（退出焦点会把焦点条一起收掉），换焦点条上的全屏键出场 */
+    if (el.close) el.close.style.display = (focused && !st.fs) ? '' : 'none';
+
+    syncFocusInfo();
+    syncFocusSound();
+  }
+
+  /* 进/出 solo 也给一次 FLIP；其它情况直接落到最终类名（dur===0 = 不播动画） */
+  function applyModeAnimated(dur) {
+    if (!el.grid) return;
+    var wasSolo = el.grid.classList.contains('is-solo');
+    var nowSolo = liveCount() === 1;
+    if (dur === 0 || wasSolo === nowSolo) { applyMode(); return; }
+    flipLayout(applyMode, dur || FOCUS_MS);
+  }
+
+  /* 进入 / 切换焦点：旧的静音降档，新的升档出声，几何变化走 FLIP */
   function openFocus(c) {
     if (!c || !st.alive) return;
-    if (st.focus === c) { closeFocus(false); return; }
+    if (liveCount() < 2) return;            /* 单路就是 solo，没有「放大」这回事 */
     var prev = st.focus;
+    if (prev === c) return;                 /* 已聚焦：声音由 tileTap 管 */
+    st.focus = c;                           /* 先定焦点：qnFor 才分得清谁是主画面 */
     if (prev) {
-      prev.qn = THUMB_QN;
+      prev.qn = qnFor(prev);
       muteCell(prev);
       scheduleQn(prev);
     }
-    st.focus = c;
-    c.qn = FOCUS_QN;
-    /* 进焦点仍然默认静音：要出声点焦点条的喇叭，或双击前先单击开声 */
-    muteCell(c);
-    syncFocusSound();
+    c.qn = qnFor(c);
+    st.barMode = 'focus';                   /* applyMode 要等 FLIP 结束才跑，先记成焦点态，不重复计时 */
+    syncFocusInfo();                        /* 条要立刻出现，先刷成新焦点那一路 */
+    wakeFocusBar();
     flipLayout(function () {
-      applyFocusClasses();
-      if (el.focusBar) el.focusBar.hidden = false;
+      applyMode();                          /* 先改类（几何归 CSS） */
       syncFocusInfo();
+      unmuteCell(c);                        /* 再出声：点谁谁最大且是唯一音源 */
+      syncFocusSound();
     }, FOCUS_MS);
     scheduleQn(c);
     wakeWallbar();
   }
 
+  /* 退出焦点：回到栅格并全静音；immediate 用于删格 / 离开页面 */
   function closeFocus(immediate) {
     var c = st.focus;
-    if (!c) return;
+    if (!c && !immediate) return;
     st.focus = null;
-    c.qn = THUMB_QN;
-    muteAll();            /* 收起放大一律回到全静音 */
-    syncFocusSound();
+    if (c) c.qn = qnFor(c);
+    hideFocusBar();                         /* 退出焦点：条立刻收，别留 4s 定时器在暗处复活 */
+    st.barMode = 'grid';
+    muteAll();                              /* 收起放大一律回到全静音 */
     function paint() {
-      applyFocusClasses();
-      if (el.focusBar) el.focusBar.hidden = true;
+      applyMode();                          /* 焦点条显隐 / is-solo / is-focusing 都归它 */
     }
     if (immediate) paint();
-    else flipLayout(paint, 300);
-    scheduleQn(c);
+    else flipLayout(paint, FOCUS_MS);
+    if (c) scheduleQn(c);
+    syncFocusSound();
     if (!immediate) {
       setTimeout(function () { if (st.alive) reconcile(); }, FOCUS_MS);
     }
   }
 
   function syncFocusInfo() {
-    var c = st.focus;
+    var c = modeCell();
     if (!c) return;
     var d = c.desc || {};
     if (el.focusName) el.focusName.textContent = d.name || nameOf(c);
@@ -1330,6 +1533,7 @@
     if (!c) return;
     if (on) unmuteCell(c);
     else { muteCell(c); syncFocusSound(); }
+    wakeFocusBar();                   /* 声音键按完重新计时，别按完就消失 */
   }
 
   function toggleCellSound(c) {
@@ -1338,7 +1542,9 @@
   }
 
   function syncFocusSound() {
-    var on = !!(st.focus && st.focus.wantSound);
+    /* solo 时焦点条还在，喇叭控制的是那唯一一路 */
+    var c = modeCell();
+    var on = !!(c && c.wantSound);
     st.focusMuted = !on;
     setSoundIcon(on);
   }
@@ -1347,9 +1553,9 @@
     Object.keys(st.cells).forEach(function (room) { muteCell(st.cells[room]); });
   }
 
-  /* 焦点条那颗声音按钮：直接切焦点格（和单击瓦片同一条链路） */
+  /* 焦点条那颗声音按钮：切当前焦点格（solo 时就是那唯一一路） */
   function setSound(on) {
-    var c = st.focus;
+    var c = modeCell();
     if (!c) return;
     applyCellSound(c, !!on);
   }
@@ -1372,11 +1578,25 @@
     }, WALL_IDLE);
   }
 
+  /* 监控墙是系统栏沉浸的唯一使用者（播放器 / 直播全屏走 setFullscreen，原生自己合并）。
+     这里只是个薄壳，重复调用由 RR.sysbar 的 want 去重吃掉（例如 leave 和 setWall(false)
+     同时发生，原生只会收到一次 false）。 */
+  function sysbarWall(on) {
+    if (!RR.sysbar) return;
+    if (on) RR.sysbar.hide('wall');
+    else RR.sysbar.show('wall');
+  }
+
   function setWall(on) {
     on = !!on;
     if (!el.view) return;
+    /* 系统栏跟墙严格同步：墙在 = hide('wall')，墙不在 = show('wall')。
+       放在几何/类名之前调用，进墙和退墙的每条路径（手动 / 横屏自动 / 路由同步）
+       都必经这里；RR.sysbar 内部按 want 去重，重复喊不会重复过桥。 */
+    sysbarWall(on);
     if (st.wall === on) {
       if (on) wakeWallbar();
+      applyMode();                          /* 墙的状态没变也要保证类名和模式一致 */
       return;
     }
     st.wall = on;
@@ -1391,6 +1611,7 @@
       st.wallTimer = 0;
       if (el.wallBar) el.wallBar.classList.remove('is-away');
     }
+    applyMode();                            /* 进/退墙后 is-solo 等类名重新校准 */
   }
 
   function enterWall() {
@@ -1402,8 +1623,10 @@
 
   function exitWall() {
     st.wallManual = false;
+    if (st.focus) closeFocus(true);          /* 退出墙一律先回栅格（契约 §2.6） */
     setOrient('portrait');
     setWall(false);
+    sysbarWall(false);                       /* setWall(false) 已覆盖；显式再喊一次，靠 RR.sysbar 去重 */
   }
 
   /* 进入/离开页面时决定墙的状态；竖屏手动进墙也保留 */
@@ -1411,17 +1634,104 @@
     if (!st.alive) { setWall(false); return; }
     var want = isLandscape() ? (st.wallManual !== false) : (st.wallManual === true);
     setWall(want);
+    /* 兜底：路由已经切到别的视图、类名却还挂着 is-wall —— 系统栏必须交回去，
+       别让别的页面顶着全屏 */
+    var offRoute = typeof RR.route === 'function' && RR.route() !== 'monitor';
+    if (offRoute && el.view && el.view.classList.contains('is-wall')) sysbarWall(false);
   }
 
   function onOrient() {
     if (!isLandscape() && st.wallManual === false) st.wallManual = null;
     if (!st.alive) return;
+    /* 全屏里屏幕本来就是横的：别让「横屏自动进墙」把全屏布局顶掉（8.6） */
+    if (st.fs) { applyMode(); return; }
     if (isLandscape()) {
       if (!st.wall && st.wallManual !== false) setWall(true);
     } else if (st.wall && st.wallManual !== true) {
       setWall(false);
     }
-    if (st.focus) applyFocusClasses();
+    applyMode();
+  }
+
+  /* ============================================================
+     全屏模式（8.6）：st.fs
+     · 进：系统栏 hide('monfs') → 桥 setOrientation('landscape') → 桥 setFullscreen(true)
+       → 视图 body 两个类 → 焦点条露面（4s 后自动收）
+     · 出：严格反向（setFullscreen(false) → setOrientation('auto') → sysbar.show('monfs')）
+     · 桥一律 try/catch + 缺方法跳过：桌面 / 旧包没有 setFullscreen 也不报错
+     · 全屏里不碰 setFullscreen（只在 enter / exit 各一次，applyMode 只改类名）
+     · 原生返回键先问 window.__rrExitFs：这里挂一条，离开页面还原成挂之前的钩子
+     ============================================================ */
+  function fsBridge(on) {
+    var BR = window.AndroidRadio;
+    if (!BR || typeof BR.setFullscreen !== 'function') return;
+    try { BR.setFullscreen(!!on); } catch (e) { }
+  }
+
+  function paintFsBtn() {
+    if (!el.fsBtn) return;
+    var on = !!st.fs;
+    el.fsBtn.setAttribute('aria-label', on ? '退出全屏' : '全屏播放');
+    el.fsBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    /* 图标：铺满用 expand，全屏中换 collapse（和 30-player 的 #播放器全屏键同一套） */
+    var ico = RR.$('[data-ico]', el.fsBtn);
+    if (ico) {
+      ico.dataset.ico = on ? 'collapse' : 'expand';
+      ico.innerHTML = RR.ICO(on ? 'collapse' : 'expand', 20);
+      ico.dataset.iconized = '1';
+    }
+  }
+
+  function enterMonitorFs() {
+    if (!st.alive || st.fs) return;
+    st.fs = true;
+    if (RR.sysbar) { try { RR.sysbar.hide('monfs'); } catch (e) { } }
+    setOrient('landscape');                  /* 先转屏再全屏：部分机型反过来会把第一次全屏吃掉 */
+    fsBridge(true);
+    if (el.view) el.view.classList.add('is-mon-fs');
+    document.body.classList.add('mon-fs');
+    paintFsBtn();
+    applyMode();                             /* 栅格类名 / 焦点条显隐照跑（不涉及 setFullscreen） */
+    wakeFocusBar();
+  }
+
+  function exitMonitorFs() {
+    if (!st.fs) return;
+    st.fs = false;
+    fsBridge(false);                         /* 反向：先退全屏，再交回旋转和系统栏 */
+    setOrient('auto');                       /* 沿用 leave/exitWall 的取值习惯 */
+    if (RR.sysbar) { try { RR.sysbar.show('monfs'); } catch (e) { } }
+    if (el.view) el.view.classList.remove('is-mon-fs');
+    document.body.classList.remove('mon-fs');
+    paintFsBtn();
+    resetTap();                              /* 半截的单击/双击状态一并清掉 */
+    applyMode();
+  }
+
+  function toggleMonitorFs() { if (st.fs) exitMonitorFs(); else enterMonitorFs(); }
+
+  /* 全屏里单击画面：只显隐 chrome（焦点条），不切声音（避免误触） */
+  function toggleFocusChrome() {
+    if (!el.focusBar) return;
+    if (el.focusBar.hidden) wakeFocusBar();
+    else hideFocusBar();
+  }
+
+  /* 挂/摘原生返回键钩子：先存旧值（30-player / 35-fs / 41-live 都串在这个链上，别覆盖） */
+  function hookExitFs() {
+    if (fsHook && window.__rrExitFs === fsHook) return;   /* 还是我们那条，不重复包装 */
+    fsHookPrev = window.__rrExitFs || null;
+    fsHook = function () {
+      if (st.fs) { exitMonitorFs(); return true; }
+      return fsHookPrev ? fsHookPrev() : false;
+    };
+    window.__rrExitFs = fsHook;
+  }
+
+  function unhookExitFs() {
+    if (fsHook && window.__rrExitFs === fsHook) window.__rrExitFs = fsHookPrev || null;
+    fsHook = null;
+    fsHookPrev = null;
   }
 
   /* ---------- 铺满 / 完整 ----------
@@ -1462,24 +1772,82 @@
     }
   }
 
-  /* ---------- 手势：单击开声 / 双击放大 / 长按拖动 ---------- */
-  /* 单击先等 DOUBLE_MS，确认不是双击再开声；双击直接放大/还原 */
+  /* ---------- 手势：单击放大并出声 / 双击大格退出 / 长按拖动 ----------
+     8.4 起单击立即生效，不再等 DOUBLE_MS：
+     · 只剩一路（solo）：单击 = 开关这一路的声音
+     · 两路以上未聚焦：单击任意瓦片 = 立刻聚焦它并出声（唯一音源）
+     · 已聚焦：单击小图 = 焦点切过去（声音跟着走）；单击大格 = 只切它自己的声音
+     · 已聚焦时双击大格（同格、两次间隔 < DOUBLE_MS、落点相近）= 退出放大并全静音
+     8.6 起全屏优先：
+     · 全屏里双击 = 退出全屏；全屏里单击 = 只显隐焦点条（不切声音）
+     · solo 里双击 = 进全屏（单击切声音延后 DOUBLE_MS，命中双击就吃掉，不误开声） */
+  function resetTap() {
+    clearTimeout(tap.timer);
+    tap = { c: null, at: 0, x: 0, y: 0, timer: 0 };
+  }
+
+  /* 两次落点算不算同一处的双击 */
+  function tapNear(c, t, x, y) {
+    return tap.c === c && !!tap.at && (t - tap.at) < DOUBLE_MS &&
+      Math.abs(x - tap.x) <= DOUBLE_SLOP && Math.abs(y - tap.y) <= DOUBLE_SLOP;
+  }
+
   function tileTap(c, e) {
+    if (!st.alive || !c) return;
     var t = nowMs();
     var x = (e && e.clientX) || 0, y = (e && e.clientY) || 0;
-    if (tap.c === c && tap.timer && (t - tap.at) < DOUBLE_MS &&
-        Math.abs(x - tap.x) <= DOUBLE_SLOP && Math.abs(y - tap.y) <= DOUBLE_SLOP) {
-      clearTimeout(tap.timer);
-      tap = { c: null, at: 0, x: 0, y: 0, timer: 0 };
-      openFocus(c);
+    var count = liveCount();
+
+    /* ① 全屏优先（契约 §A2）：双击 = 退出全屏；单击 = 只显隐 chrome，不切声音。
+       这一支必须排在最前，别和「双击大格退出放大」抢 */
+    if (st.fs) {
+      if (tapNear(c, t, x, y)) {
+        resetTap();
+        exitMonitorFs();
+        return;
+      }
+      tap = { c: c, at: t, x: x, y: y, timer: 0 };
+      toggleFocusChrome();
       return;
     }
-    clearTimeout(tap.timer);
-    tap = { c: c, at: t, x: x, y: y, timer: 0 };
-    tap.timer = setTimeout(function () {
-      tap = { c: null, at: 0, x: 0, y: 0, timer: 0 };
-      toggleCellSound(c);
-    }, DOUBLE_MS);
+
+    wakeFocusBar();                         /* 任何一次点击都顺带把条唤回来（语义不变） */
+    var isMain = count >= 2 && st.focus === c;
+
+    if (isMain) {
+      if (tapNear(c, t, x, y)) {
+        resetTap();
+        closeFocus(false);
+        return;
+      }
+      tap = { c: c, at: t, x: x, y: y, timer: 0 };
+      toggleCellSound(c);                   /* 大格：只切自己的声音，保持最大 */
+      return;
+    }
+
+    /* ② solo：双击画面 = 进全屏；单击 = 开关声音。
+       单击延后 DOUBLE_MS 才出手，命中双击就把这次声音切换吃掉，
+       否则「双击进全屏」会顺带把声音开/关一下（默认静音时尤其刺眼） */
+    if (count <= 1) {
+      if (tapNear(c, t, x, y)) {
+        resetTap();
+        enterMonitorFs();
+        return;
+      }
+      var cc = c;
+      clearTimeout(tap.timer);
+      tap = { c: c, at: t, x: x, y: y, timer: 0 };
+      tap.timer = setTimeout(function () {
+        tap.timer = 0;
+        resetTap();
+        if (!st.alive || st.fs) return;     /* 期间进了全屏 / 离开页面：不补这一下 */
+        toggleCellSound(cc);
+      }, DOUBLE_MS);
+      return;
+    }
+
+    resetTap();
+    openFocus(c);                           /* 进入 / 切换焦点，并立刻出声 */
   }
 
   /* ---------- 长按拖动排序 ---------- */
@@ -1538,6 +1906,7 @@
   function dragArm() {
     var d = st.drag;
     if (!d || !d.c) return;
+    if (st.focus) return;                    /* 聚焦态不允许长按拖动排序 */
     d.active = true;
     var c = d.c;
     /* 8.0 修复：拖动目标用「拖动开始时冻结的格子槽位」判定，不再用 elementFromPoint。
@@ -1673,7 +2042,7 @@
       c.el.style.transformOrigin = '';
       /* 长按没移动就松手：不改任何状态（不进焦点、不开声）。
          松手后 WebView 还会补一次 click，靠上面 skipClickAt 吃掉，
-         否则会和「单击开声」打架。 */
+         否则会和 tileTap 的单击（放大并出声）打架。 */
     }
   }
 
@@ -1732,6 +2101,7 @@
     el.focusTitle = RR.$('#mon-focus-title');
     el.focusOnline = RR.$('#mon-focus-online');
     el.sound = RR.$('#mon-focus-sound');
+    el.fsBtn = RR.$('#mon-focus-fs');
     el.close = RR.$('#mon-focus-close');
 
     if (!el.grid) return;
@@ -1771,6 +2141,13 @@
       el.sound.addEventListener('click', function () {
         setSound(!(st.focus && st.focus.wantSound));
       });
+    }
+    /* 焦点条上的全屏键：一个按钮两态（全屏中 aria-label / 图标都换成「退出全屏」） */
+    if (el.fsBtn) el.fsBtn.addEventListener('click', function () { toggleMonitorFs(); });
+    /* 焦点条内部点击（声音键 / 收起键）也重置隐藏计时 */
+    if (el.focusBar) {
+      el.focusBar.addEventListener('pointerdown', barInteraction, { passive: true });
+      el.focusBar.addEventListener('click', barInteraction);
     }
 
     RR.$$('button', el.seg).forEach(function (b) {
@@ -1825,13 +2202,17 @@
     });
 
     setSoundIcon(false);
+    paintFsBtn();
+    hookExitFs();                /* 原生返回键先问 __rrExitFs：全屏中先退全屏，再交回给别的模块 */
     syncUI();
+    applyMode();                 /* 初始状态（空墙 / 已有格）先把 is-solo 等类名对齐 */
   }
 
   function enter() {
     if (!st.mounted) mount();
     if (!el.grid) return;
-    if (st.alive) { syncWallForRoute(); return; }
+    hookExitFs();                /* leave 会摘钩子，回页面时重新挂上（mount 只跑一次） */
+    if (st.alive) { syncWallForRoute(); applyMode(); return; }
     st.alive = true;
 
     /* 8.0：进入监控页不再抢原生回放音频；只有用户开声时才 RR.player.stop() */
@@ -1846,20 +2227,28 @@
     startRefresher();
     syncUI();
     syncWallForRoute();
+    applyMode();
   }
 
   function leave() {
+    if (st.fs) exitMonitorFs();       /* 全屏中离开：原生全屏 / 旋转 / 系统栏先交回去 */
+    unhookExitFs();                   /* 返回键钩子还原成挂之前的那条链（别把播放器/直播的坑位吞了） */
     st.alive = false;
     dragCancel();
     clearTimeout(tap.timer);
-    tap = { c: null, at: 0, x: 0, y: 0, timer: 0 };
+    resetTap();
     closeFocus(true);
+    hideFocusBar();                   /* 离开页面：条和它的定时器一个都不留 */
+    clearTimeout(st.flipTimer);       /* FLIP 的 is-flipping 别残留到别的视图 */
+    st.flipTimer = 0;
+    if (el.grid) el.grid.classList.remove('is-flipping');
     stopWatchdog();
     stopRefresher();
     if (st.wall) {
       setWall(false);
       setOrient('auto');
     }
+    sysbarWall(false);                /* 墙没生效也兜底：离开监控页一律把系统栏交回去 */
     st.wallManual = null;
     clearTimeout(st.wallTimer);
     st.wallTimer = 0;
@@ -1879,6 +2268,7 @@
     });
     syncFocusSound();
     syncUI();
+    applyMode();                        /* 别把 is-focusing / is-solo 残留到别的视图 */
   }
 
   /* ---------- 对外 ---------- */
@@ -1892,10 +2282,14 @@
     debug: function () {
       return {
         wall: st.wall,
+        fs: !!st.fs,
         layout: st.layout,
         fit: st.fit,
         order: st.order.slice(),
         focus: st.focus ? st.focus.room : '',
+        count: liveCount(),
+        mode: liveCount() === 1 ? 'solo' : ((liveCount() >= 2 && st.focus) ? 'focus' : 'grid'),
+        thumbs: liveCount() >= 2 ? Math.max(0, liveCount() - 1) : 0,
         cells: Object.keys(st.cells).map(function (room) {
           var c = st.cells[room];
           return {
@@ -1923,6 +2317,7 @@
       return c ? !!c.wantSound : false;
     },
     wall: function (on) { if (on) enterWall(); else exitWall(); },
+    fs: function (on) { if (on === false) exitMonitorFs(); else enterMonitorFs(); return !!st.fs; },
     arrange: autoArrange
   };
 

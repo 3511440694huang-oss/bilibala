@@ -31,8 +31,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.path.join(ROOT, "mockdata")
 
-VERSION = "8.2.0"
-BUILD = "apk-820"
+VERSION = "8.6.0"
+BUILD = "apk-860"
 DEFAULT_PORT = 18801
 
 # ---------------------------------------------------------------- 线程与状态
@@ -729,21 +729,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._now_payload())
 
         if path == "/api/playurl":
-            qn = (query.get("qn") or ["64"])[0]
+            qn = (query.get("qn") or ["0"])[0]
             try:
                 wanted = int(qn)
             except (TypeError, ValueError):
-                wanted = 64
+                wanted = 0
             accepted = [
+                {"qn": 116, "desc": "1080P60"},
                 {"qn": 80, "desc": "1080P"},
                 {"qn": 64, "desc": "720P"},
                 {"qn": 32, "desc": "480P"},
             ]
             valid = {item["qn"] for item in accepted}
-            current = wanted if wanted in valid else 64
-            desc = {80: "1080P", 64: "720P", 32: "480P"}[current]
+            # qn=0 = 自动：夹具回最高档，跟真机 DASH 的行为对齐
+            current = wanted if wanted in valid else (116 if wanted == 0 else 64)
+            desc = {116: "1080P60", 80: "1080P", 64: "720P", 32: "480P"}[current]
             return self._json({
                 "media": "/test.mp4",
+                # 夹具是一份合流 MP4：split=false + audio 空，前端会走 fallback 分支
+                "audio": "",
+                "split": False,
+                "format": "mp4",
                 "length": 180000,
                 "quality": current,
                 "qualityDesc": desc,
@@ -797,23 +803,31 @@ class Handler(BaseHTTPRequestHandler):
             if not room:
                 room = station["room"] if station else "2233"
             uname = station["name"] if station else "夜航星"
+            # 8.4.1：监控焦点格会显式带 qn（10000 = 原画，小图 250 超清）。
+            # 不带 / 非法 / <=0 一律按 250，跟后端 LIVE_QN_DEFAULT 一致
+            try:
+                qn = int((query.get("qn") or [""])[0] or 0)
+            except (TypeError, ValueError):
+                qn = 0
+            if qn <= 0:
+                qn = 250
+            qualities = [{"qn": 250, "desc": "超清"}, {"qn": 150, "desc": "高清"}]
+            if qn == 10000:
+                qualities.insert(0, {"qn": 10000, "desc": "原画"})
             return self._json({
                 "room": room,
-                "url": "/api/live/stream?qn=250",
-                "qn": 250,
-                "current_qn": 250,
+                "url": "/api/live/stream?qn=%d" % qn,
+                "qn": qn,
+                "current_qn": qn,
                 "living": True,
                 "title": "夜间歌回",
                 "uname": uname,
                 "online": 12345,
-                "qualities": [
-                    {"qn": 250, "desc": "原画"},
-                    {"qn": 150, "desc": "高清"},
-                ],
+                "qualities": qualities,
                 "kind": "flv",
                 # 8.0.1：直连流地址（真机由后端从 B 站 playUrl 取出；mock 指回本机中转即可）
-                "flv": "/api/live/stream?room=%s&qn=250" % room,
-                "flv_qn": 250,
+                "flv": "/api/live/stream?room=%s&qn=%d" % (room, qn),
+                "flv_qn": qn,
             })
 
         if path == "/api/live/stream":

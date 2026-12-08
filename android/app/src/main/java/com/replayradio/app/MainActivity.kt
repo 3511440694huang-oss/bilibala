@@ -62,8 +62,10 @@ class MainActivity : AppCompatActivity() {
     private var controller: MediaController? = null
     private var cachePurged = false
     private var pageLoaded = false
-    /** 网页里的全屏播放是否开着：返回键要先把这一层吃掉，而不是退出 App */
-    private var fsActive = false
+    /** 网页里的全屏播放是否开着：返回键要先把这一层吃掉，而不是退出 App（桥接线程也会读） */
+    @Volatile private var fsActive = false
+    /** 8.5 监控墙：只隐藏系统栏、**不动旋屏**的沉浸式开关。和 fsActive 或运算后统一应用 */
+    @Volatile private var immActive = false
     private var controllerRetry = 0
     // 画中画状态：页面据此收起/恢复播放 UI，桥接线程也可能读
     @Volatile private var pip = false
@@ -85,6 +87,8 @@ class MainActivity : AppCompatActivity() {
     // 为什么不在 onUserLeaveHint 里回查 MediaController：那时 Activity 已经在准备离开，
     // 而且桥接线程不能碰 media3 的控制器，拿一份现成快照最稳。
     @Volatile private var lastUrl = ""
+    // DASH 的声音轨（8.3）：非空时小窗要把它和画面合成一路，否则小窗只有画面。
+    @Volatile private var lastAudio = ""
     @Volatile private var lastTitle = ""
     @Volatile private var lastPos = 0L
     @Volatile private var lastLive = false
@@ -110,11 +114,32 @@ class MainActivity : AppCompatActivity() {
 
         // 内嵌服务必须先在后台线程启动，再加载页面
         scope.launch(Dispatchers.IO) {
-            try { ApiClient.ensureServer(applicationContext); Diag.log("server started port=${ApiClient.serverPort()}") }
-            catch (e: Exception) { Diag.log("server FAILED: ${e.message}") }
+            var serverOk = false
+            try {
+                ApiClient.ensureServer(applicationContext)
+                serverOk = true
+                Diag.log("server started port=${ApiClient.serverPort()}")
+            } catch (e: Exception) {
+                Diag.log("server FAILED: ${e.message}")
+            }
             // 必须显式回主线程：内层 launch 会继承 IO 调度器，
             // 在后台线程调用 WebView.loadUrl 会抛 CalledFromWrongThreadException 而闪退。
             scope.launch(Dispatchers.Main) {
+                if (!serverOk) {
+                    // 8.6：服务没起来就绝不 loadUrl 固定端口 —— 18765 上可能是别的
+                    // App 的页面，而我们的原生桥已经注入，等于把控制权递给陌生人。
+                    // 先把桥摘掉，再加载本地错误页，让用户自己重试。
+                    try { web.removeJavascriptInterface("AndroidRadio") } catch (_: Exception) {}
+                    Diag.log("本地服务不可用，加载错误页")
+                    try {
+                        web.loadDataWithBaseURL(
+                            null, BOOT_ERROR_HTML, "text/html", "UTF-8", null
+                        )
+                    } catch (e: Exception) {
+                        Diag.log("error page FAILED: ${e.message}")
+                    }
+                    return@launch
+                }
                 Diag.log("loadUrl on main thread")
                 try {
                     web.loadUrl("http://127.0.0.1:${ApiClient.serverPort()}/")
@@ -166,6 +191,27 @@ try{
         private const val MAX_SUBTITLE_BYTES = 4 * 1024 * 1024
         /** 悬浮窗关窗回调的「没有事件」哨兵值 */
         private const val NONE_POS = Long.MIN_VALUE
+
+        /**
+         * 内嵌服务起不来时的兜底页。刻意不带任何脚本与远程资源：
+         * 这时 WebView 已经摘掉原生桥，只给一句可操作的话。
+         */
+        private const val BOOT_ERROR_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>哔哩吧啦</title><style>
+html,body{height:100%;margin:0;background:#0B0C0E;color:#E3E3E3;
+font:15px/1.7 -apple-system,"HarmonyOS Sans SC","Noto Sans SC",sans-serif}
+.wrap{max-width:420px;margin:0 auto;padding:96px 24px 0;text-align:left}
+h1{margin:0 0 12px;font-size:20px;font-weight:600;color:#A8C7FA}
+p{margin:0 0 10px;color:#9AA0A6}
+button{margin-top:18px;padding:12px 22px;border:0;border-radius:22px;
+background:#A8C7FA;color:#0B0C0E;font-size:15px;font-weight:600}
+</style></head><body><div class="wrap">
+<h1>本地服务起不来</h1>
+<p>App 内置的本地端口被占满了（18765–18769），页面没有加载，以免打开别人的页面。</p>
+<p>请先关掉可能占用端口的其他工具，再点重试（不行就重开 App）。</p>
+<button onclick="location.replace('rrboot://retry')">重试</button>
+</div></body></html>"""
     }
 
     private fun configureWebView() {
@@ -219,6 +265,11 @@ try{
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val u = request?.url?.toString() ?: return false
+                // 启动失败页的「重试」：重建 Activity，重新走一遍端口绑定
+                if (u == "rrboot://retry") {
+                    try { recreate() } catch (_: Exception) {}
+                    return true
+                }
                 // 只放行本地页面；外部链接交给系统浏览器
                 if (u.startsWith("http://127.0.0.1:${ApiClient.serverPort()}")) return false
                 if (u.startsWith("http://") || u.startsWith("https://")) {
@@ -528,7 +579,8 @@ try{
      * 起悬浮窗。必须先停 PlaybackService：小窗自带一台 ExoPlayer，两台一起放就是双声。
      * startService / dispatchOverlay 都要求主线程（桥接线程调过来时用 onMainSync 兜一层）。
      */
-    private fun startOverlay(title: String, url: String, pos: Long, live: Boolean): Boolean {
+    private fun startOverlay(title: String, url: String, pos: Long, live: Boolean,
+                             audio: String = ""): Boolean {
         if (url.isEmpty()) return false
         return try {
             try {
@@ -538,7 +590,7 @@ try{
             } catch (e: Exception) {
                 Diag.log("stop playback before overlay failed: ${e.javaClass.simpleName}")
             }
-            OverlayService.start(this, url, title, pos, live)
+            OverlayService.start(this, url, title, pos, live, audio)
             // 告诉页面小窗接上了：直播页的 <video> 是在网页里自己出声的，
             // 起窗后得让它静音/停掉，不然和悬浮窗一起响。
             dispatchOverlay(true, pos)
@@ -575,6 +627,8 @@ try{
         } catch (e: Exception) {
             Diag.log("overlay resume failed: ${e.javaClass.simpleName}")
         }
+        // 8.5：从权限弹窗/后台回来系统会把系统栏还回来，仍处于任一全屏时重放一次隐藏
+        if (fsActive || immActive) applySystemBars()
     }
 
     /**
@@ -597,7 +651,7 @@ try{
                 Diag.log("auto overlay: 无悬浮窗权限，直接退后台（不进画中画）")
                 return
             }
-            if (startOverlay(lastTitle, lastUrl, lastPos, lastLive)) {
+            if (startOverlay(lastTitle, lastUrl, lastPos, lastLive, lastAudio)) {
                 Diag.log("auto overlay: 播放中退后台，已弹悬浮窗")
             }
         } catch (e: Exception) {
@@ -617,11 +671,8 @@ try{
             // 主动 resume 一次保证 <video> 继续走（我们从不调用 web.onPause()）。
             try { web.onResume(); web.resumeTimers() } catch (_: Exception) {}
         } else {
-            try {
-                val w = window
-                WindowCompat.getInsetsController(w, w.decorView)
-                    .show(WindowInsetsCompat.Type.systemBars())
-            } catch (_: Exception) {}
+            // 8.5：走统一出口，别在这里硬 show —— 剩下任一全屏开关还开着就该继续隐藏
+            applySystemBars()
         }
         dispatchPip(isInPictureInPictureMode)
     }
@@ -633,6 +684,37 @@ try{
             REQ_FILE -> handleFileChooserResult(resultCode, data)
             REQ_SUBTITLE -> handleSubtitleResult(resultCode, data)
         }
+    }
+
+    /**
+     * 系统栏（状态栏 + 全面屏小白条）的唯一出口。8.5 起两个开关合并：
+     * `fsActive`（播放器全屏，附带旋屏）与 `immActive`（监控墙沉浸式，不旋屏），
+     * 任一为 true 就隐藏，两个都关才恢复 —— 一方退出不会把另一方的全屏打断。
+     * 必须在主线程调用。
+     */
+    private fun applySystemBars() {
+        try {
+            val w = window
+            val ctl = WindowCompat.getInsetsController(w, w.decorView)
+            if (fsActive || immActive) {
+                ctl.hide(WindowInsetsCompat.Type.systemBars())
+                ctl.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                ctl.show(WindowInsetsCompat.Type.systemBars())
+            }
+        } catch (e: Exception) {
+            Diag.log("applySystemBars failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 兜底：下拉通知栏、权限弹窗、切后台回来，系统都会把系统栏还回来。
+     * 焦点回来时只要有一方还开着就重放一次隐藏。
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (fsActive || immActive)) applySystemBars()
     }
 
     /** JS → 原生：播放 / 停止 / 状态 / 取源。 */
@@ -649,6 +731,35 @@ try{
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
             else startService(intent)
+        }
+
+        /**
+         * 8.3：带声音轨的播放（DASH）。画面归网页 <video>，声音交给后台播放器。
+         * 老页面只会调 play()，所以另开一个方法，不动旧签名（缓存里的旧 app.js 还能跑）。
+         */
+        @JavascriptInterface
+        fun play2(title: String, streamUrl: String, audioUrl: String, positionMs: Long,
+                  durationMs: Long, key: String, cover: String) {
+            val intent = Intent(this@MainActivity, PlaybackService::class.java).apply {
+                action = PlaybackService.ACTION_PLAY
+                putExtra("title", title)
+                putExtra("url", streamUrl)
+                putExtra("audioUrl", audioUrl)
+                putExtra("positionMs", positionMs)
+                putExtra("key", key)
+                putExtra("cover", cover)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+            else startService(intent)
+        }
+
+        /**
+         * 和 setNowPlaying 成对：退后台要弹小窗时，声音轨得一起交给 OverlayService，
+         * 否则小窗只有画面没有声音。直播/单流播放传空串。
+         */
+        @JavascriptInterface
+        fun setNowAudio(url: String) {
+            try { lastAudio = if (url == "null") "" else url } catch (_: Exception) {}
         }
 
         @JavascriptInterface
@@ -707,7 +818,7 @@ try{
         /** 时长；media3 用 C.TIME_UNSET（Long.MIN_VALUE+1）表示未知，翻成 -1 给 JS 好判断。 */
         @JavascriptInterface fun getDuration(): Long = snapDur
 
-        @JavascriptInterface fun getVersion(): String = "7.1.1"
+        @JavascriptInterface fun getVersion(): String = "8.6.0"
 
         // ---------- 8.2 悬浮窗（退后台小窗继续播，替代自动画中画） ----------
         // 这些方法的调用线程是 WebView 的 JavaBridge 线程：凡是碰窗口/服务的都走
@@ -731,8 +842,31 @@ try{
                 lastPos = if (positionMs > 0) positionMs else 0L
                 lastLive = live
                 lastPlaying = playing
+                // 快照换了就作废旧声音轨；回放页会在同一个 tick 里紧接着 setNowAudio 补回来，
+                // 直播/其它源没有声音轨，正好保持空串。
+                lastAudio = ""
             } catch (e: Exception) {
                 Diag.log("setNowPlaying failed: ${e.javaClass.simpleName}")
+            }
+        }
+
+        /**
+         * 8.3：带声音轨的播放快照。一次 JNI 写全，避免 setNowPlaying 先清空、
+         * 紧接着 setNowAudio 再补的竞态 —— onUserLeaveHint 正好落在两次调用之间时，
+         * 小窗会没声音，而页面隐藏后 tick 不再跑，不会自愈。
+         */
+        @JavascriptInterface
+        fun setNowPlaying2(url: String, title: String, positionMs: Long, live: Boolean,
+                           playing: Boolean, audioUrl: String) {
+            try {
+                lastUrl = url
+                lastTitle = title
+                lastPos = if (positionMs > 0) positionMs else 0L
+                lastLive = live
+                lastPlaying = playing
+                lastAudio = if (audioUrl == "null") "" else audioUrl
+            } catch (e: Exception) {
+                Diag.log("setNowPlaying2 failed: ${e.javaClass.simpleName}")
             }
         }
 
@@ -779,6 +913,18 @@ try{
             return onMainSync({ startOverlay(title, url, positionMs, live) }, false)
         }
 
+        /** 8.3：带声音轨的小窗（DASH）。单流播放继续用 showOverlay。 */
+        @JavascriptInterface
+        fun showOverlay2(title: String, url: String, audioUrl: String, positionMs: Long,
+                         live: Boolean): Boolean {
+            if (url.isEmpty()) return false
+            val allowed = try {
+                Settings.canDrawOverlays(this@MainActivity)
+            } catch (_: Exception) { false }
+            if (!allowed) return false
+            return onMainSync({ startOverlay(title, url, positionMs, live, audioUrl) }, false)
+        }
+
         /** 收窗（把位置带回来，页面接着放）。 */
         @JavascriptInterface
         fun hideOverlay(): Boolean = try {
@@ -801,18 +947,39 @@ try{
         fun setFullscreen(on: Boolean) {
             runOnUiThread {
                 fsActive = on
-                val w = window
-                val ctl = WindowCompat.getInsetsController(w, w.decorView)
-                if (on) {
-                    ctl.hide(WindowInsetsCompat.Type.systemBars())
-                    ctl.systemBarsBehavior =
-                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                // 旋屏行为保持不变（8.5 不动这一段）：进全屏转横屏，退出交回系统
+                requestedOrientation = if (on) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 } else {
-                    ctl.show(WindowInsetsCompat.Type.systemBars())
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
+                // 系统栏统一走 applySystemBars：immActive 还开着时不会因为这里退出而露出来
+                applySystemBars()
             }
+        }
+
+        /**
+         * 8.5：只隐藏/恢复系统栏的沉浸式开关（监控墙用）。
+         * **不碰 requestedOrientation** —— 监控墙要不要横屏由页面自己调 setOrientation 决定，
+         * 这里再转一次会把竖屏手动进墙的路径也转过去。
+         */
+        @JavascriptInterface
+        fun setImmersive(on: Boolean) {
+            runOnUiThread {
+                immActive = on
+                applySystemBars()
+            }
+        }
+
+        /**
+         * 探针/调试：当前是否隐藏系统栏（= fsActive || immActive）。
+         * 桥接线程直接读字段（两个都是 @Volatile），不走主线程、不抛异常。
+         */
+        @JavascriptInterface
+        fun isImmersive(): Boolean = try {
+            fsActive || immActive
+        } catch (_: Exception) {
+            false
         }
 
         // ---------- 7.1 播放器原生能力（PLAYER-CONTRACT §2） ----------
@@ -892,7 +1059,8 @@ try{
 
         /**
          * 旋屏：auto / landscape / portrait / lock-landscape / lock-portrait。
-         * auto 用 FULL_SENSOR —— 系统旋屏锁开着也能跟着设备转，符合「自动旋屏」预期；
+         * auto 交回系统策略（UNSPECIFIED，等于清单默认）—— 尊重用户的旋屏锁，
+         * 不再用 FULL_SENSOR：那个会把系统锁顶掉，退出全屏后整机跟着传感器四向乱翻。
          * lock-* 用固定方向，彻底忽略传感器（躺床上看片不会自己翻）。
          */
         @JavascriptInterface
@@ -903,7 +1071,7 @@ try{
                     "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     "lock-landscape" -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                     "lock-portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    "auto", "" -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    "auto", "" -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     else -> -1
                 }
                 if (o < 0) return

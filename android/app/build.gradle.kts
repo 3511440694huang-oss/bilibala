@@ -11,8 +11,8 @@ android {
         applicationId = "com.replayradio.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 34
-        versionName = "8.2.0"
+        versionCode = 39
+        versionName = "8.6.0"
         resValue("string", "app_name", "哔哩吧啦")
     }
 
@@ -28,10 +28,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // 仓库不带签名文件：放了 keystore/debug.keystore 就直接用它签出可安装包，
-            // 没有则打未签名包（gradle 会产出 app-release-unsigned.apk）
-            signingConfig = if (rootProject.file("keystore/debug.keystore").exists())
-                signingConfigs.getByName("debug") else null
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

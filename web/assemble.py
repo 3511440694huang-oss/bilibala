@@ -30,6 +30,8 @@ BRIDGE = """<script>
   var video = document.getElementById("player");
   if (!video) { try { console.warn("bridge: #player missing"); } catch(e){} return; }
   var lastTitle = "哔哩吧啦";
+  /* 8.3 DASH：画面和声音是两条流。页面把声音轨写在 data-audio-url 上，
+     这里连同画面一起交给原生（play2）；单流播放没有这个属性，退回旧 play。 */
   var origPlay = video.play;
   video.play = function(){
     try {
@@ -42,7 +44,10 @@ BRIDGE = """<script>
         var pos = Math.max(0, Math.floor((video.currentTime || 0) * 1000));
         var key = video.dataset.key || "";
         var cover = video.dataset.cover || (location.origin + "/assets/idle.webp");
-        BR.play(lastTitle, location.origin + "/api/stream?u=" + m[1], pos, 0, key, cover);
+        var base = location.origin + "/api/stream?u=" + m[1];
+        var audio = video.dataset.audioUrl || "";
+        if (BR.play2) { BR.play2(lastTitle, base, audio, pos, 0, key, cover); }
+        else if (BR.play) { BR.play(lastTitle, base, pos, 0, key, cover); }
       }
       video.muted = true;
     } catch(e){}

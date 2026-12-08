@@ -40,7 +40,7 @@
       '<p class="muted" style="font-size:13px;line-height:1.6">填一位 B 站主播的 UID（个人主页那串数字），' +
       'TA 的直播回放会被排成一条不停的频道。</p>' +
       '<label class="sr-only" for="ob-mid">B 站 UID</label>' +
-      '<input id="ob-mid" class="fld" inputmode="numeric" autocomplete="off" placeholder="B 站 UID，例如 123456">' +
+      '<input id="ob-mid" class="fld" inputmode="numeric" autocomplete="off" placeholder="B 站 UID（个人主页那串数字）">' +
       '<div id="ob-res" class="ob-res" hidden></div>';
     var sh = RR.sheet({
       title: '先加一位主播',
@@ -55,7 +55,8 @@
     var btns = RR.$$('#sheet-foot .btn');
     btns[0].addEventListener('click', function () {
       var mid = (input.value || '').trim();
-      if (!/^\d{1,12}$/.test(mid)) { RR.toast('UID 是一串数字', 'err'); return; }
+      /* B 站新 UID 已经到 16 位（如 3493139945884106），旧版卡在 12 位会把正常 UID 判成非法 */
+      if (!/^\d{1,20}$/.test(mid)) { RR.toast('UID 是一串数字（最多 20 位）', 'err'); return; }
       btns[0].disabled = true; btns[0].textContent = '检测中…';
       RR.post('/api/stations/probe', { mid: mid }).then(function (d) {
         var p = d.probe || {};

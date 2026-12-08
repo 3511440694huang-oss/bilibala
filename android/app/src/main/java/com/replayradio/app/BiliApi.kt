@@ -43,7 +43,7 @@ object BiliApi {
         "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
     private const val LIVE_STATUS =
         "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
-    const val LIVE_QN_DEFAULT = 250          // 超清。原画(10000)带宽太大，直播默认不抢它
+    const val LIVE_QN_DEFAULT = 250          // 超清。原画(10000)带宽太大，默认不抢；监控焦点格可显式要 10000
 
     // 关注列表
     private const val FOLLOWING_API = "https://api.bilibili.com/x/relation/followings"
@@ -58,7 +58,9 @@ object BiliApi {
     private const val FOLLOW_DISK = "follow_cache.json"
 
     private val QN_DESC = mapOf(
-        80 to "1080P 高清", 74 to "720P 高清", 64 to "720P", 32 to "480P", 16 to "360P"
+        127 to "8K", 126 to "杜比视界", 125 to "HDR", 120 to "4K",
+        116 to "1080P60", 112 to "1080P 高码率",
+        80 to "1080P 高清", 74 to "720P60", 64 to "720P", 32 to "480P", 16 to "360P"
     )
     private val LIVE_QN_DESC = mapOf(
         127 to "8K", 126 to "杜比视界", 125 to "HDR", 120 to "4K", 116 to "1080P60",
@@ -690,8 +692,12 @@ object BiliApi {
         return LiveFlvStream(call, resp, BufferedInputStream(body.byteStream(), 64 * 1024), room)
     }
 
-    /** 按房间号：开播状态 + 取流信息。station 非空时用它补 uname/face（关注源没有这个名字）。 */
-    fun playInfoByRoom(room: String, station: JSONObject? = null): JSONObject {
+    /**
+     * 按房间号：开播状态 + 取流信息。station 非空时用它补 uname/face（关注源没有这个名字）。
+     * qn 是请求档位（默认 250 超清）；焦点格会要 10000，B 站拿不到时自会回落，
+     * current_qn/flv_qn 一律回传实际档位，前端按它显示。
+     */
+    fun playInfoByRoom(room: String, station: JSONObject? = null, qn: Int = LIVE_QN_DEFAULT): JSONObject {
         val out = JSONObject()
             .put("room_id", room)
             .put("mid", station?.optString("mid") ?: "")
@@ -705,7 +711,7 @@ object BiliApi {
             .put("start", 0L)
             .put("url", "https://live.bilibili.com/$room")
             .put("qualities", JSONArray())
-            .put("current_qn", LIVE_QN_DEFAULT)
+            .put("current_qn", qn)
             .put("hls", false)
         val meta = try {
             liveRoomInfo(room)
@@ -730,7 +736,7 @@ object BiliApi {
         out.put("online", meta.optLong("online"))
         out.put("start", meta.optLong("start"))
         out.put("url", "https://live.bilibili.com/$canonical")
-        if (meta.optBoolean("living")) fillLiveStream(out, canonical, LIVE_QN_DEFAULT)
+        if (meta.optBoolean("living")) fillLiveStream(out, canonical, qn)
         return out
     }
 
@@ -1292,8 +1298,138 @@ object BiliApi {
 
     private fun toHttps(u: String): String = if (u.startsWith("http://")) "https://" + u.removePrefix("http://") else u
 
-    /** 取 MP4 播放地址（fnval=1，与 Python 一致）。 */
-    fun playUrl(bvid: String, cid: String, qn: Int): JSONObject {
+    /** DASH 里的一条流（画面或声音）。id 就是 B 站的 qn/音频档 id。 */
+    private data class DashTrack(
+        val qn: Int,
+        val codec: String,
+        val bandwidth: Long,
+        val url: String
+    )
+
+    /** 编码优先级：AVC（网页和 ExoPlayer 都最稳）> HEVC > 其它。AV1 目前不给网页用。 */
+    private fun codecRank(codec: String): Int = when {
+        codec.contains("avc1") -> 0
+        codec.contains("hev1") || codec.contains("hvc1") -> 1
+        codec.startsWith("av01") || codec.contains("av01") -> 9
+        else -> 5
+    }
+
+    /**
+     * 取播放地址。**先 DASH，再 MP4**。
+     *
+     * 为什么必须走 DASH：B 站把直播回放转成合流 MP4（fnval=1）时最高只给到 720P，
+     * 1080P / 1080P60 / 4K 只存在于 DASH 的独立视频轨里。频道页原来拿 MP4 地址，
+     * 于是 vip 账号也只能放 720P —— 这不是请求参数的问题，是那条接口就不给。
+     *
+     * DASH 把画面和声音拆成两条流，落法是：
+     *   - 网页 `<video>` 只放视频轨（本来就是静音出画面）；
+     *   - 原生 ExoPlayer 放音频轨出声（后台/锁屏/悬浮窗都靠它）；
+     *   - 悬浮窗两者合并成 MergingMediaSource。
+     *
+     * 任何一步不满足（未登录、老稿件、接口不给 dash、只有 AV1）都退回原来的合流 MP4，
+     * 行为与 8.2 完全一致，不会因为升级反而放不出来。
+     */
+    fun playUrl(bvid: String, cid: String, qn: Int, forceMp4: Boolean = false): JSONObject {
+        if (!forceMp4) {
+            try {
+                return dashPlayUrl(bvid, cid, qn)
+            } catch (e: Exception) {
+                // 只记类型：异常消息里偶尔会带完整 URL（含签名参数）
+                Diag.log("dash playurl failed: ${e.javaClass.simpleName}")
+            }
+        }
+        return mp4PlayUrl(bvid, cid, qn)
+    }
+
+    /** DASH：画面/声音分开取，能拿到 1080P60、1080P 高码率。 */
+    private fun dashPlayUrl(bvid: String, cid: String, qn: Int): JSONObject {
+        val wantQn = if (qn > 0) qn else 0
+        val d = getJson(
+            "https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=$wantQn" +
+                    "&fnval=4048&fnver=0&fourk=1&platform=pc&high_quality=1",
+            "https://www.bilibili.com/video/$bvid",
+            sessCookie()
+        )
+        if (d.optInt("code") != 0) throw RuntimeException("B站返回 code=${d.optInt("code")}")
+        val data = d.optJSONObject("data") ?: JSONObject()
+        val dash = data.optJSONObject("dash") ?: throw RuntimeException("接口没有给 dash")
+
+        /* ---- 画面：同一档可能有 AVC / HEVC / AV1 三种编码，优先 AVC ---- */
+        val vArr = dash.optJSONArray("video") ?: JSONArray()
+        val byQn = HashMap<Int, DashTrack>()
+        for (i in 0 until vArr.length()) {
+            val o = vArr.optJSONObject(i) ?: continue
+            val q = o.optInt("id")
+            val codec = (o.optString("codecs") + " " + o.optString("codecid")).lowercase()
+            if (codecRank(codec) >= 9) continue          /* AV1：网页 <video> 解不了，直接跳过 */
+            val url = dashTrackUrl(o) ?: continue
+            val t = DashTrack(q, codec, o.optLong("bandwidth"), url)
+            val cur = byQn[q]
+            if (cur == null || codecRank(t.codec) < codecRank(cur.codec) ||
+                (codecRank(t.codec) == codecRank(cur.codec) && t.bandwidth > cur.bandwidth)
+            ) {
+                byQn[q] = t
+            }
+        }
+        if (byQn.isEmpty()) throw RuntimeException("dash 没有可用的视频流")
+
+        /* 要哪一档：指定档没有就取不高于它的最高档。
+           自动档封顶 1080P60：4K 的码率对手机流量/解码都不划算，真要可以在菜单里手动选。 */
+        val cap = if (wantQn > 0) wantQn else 116
+        var pickQn = -1
+        for (q in byQn.keys) { if (q <= cap && q > pickQn) pickQn = q }
+        if (pickQn < 0) pickQn = byQn.keys.maxOrNull() ?: -1
+        val pick = byQn[pickQn] ?: throw RuntimeException("dash 没有可用档位")
+        /* 未登录 / Cookie 过期时 B 站把 DASH 压到 480P，反而比合流 MP4 的 720P 差。
+           低于 720P 就不硬上 DASH，退回 MP4（那里匿名也给到 720P）。 */
+        if (pickQn < 64) throw RuntimeException("dash 最高档低于 720P")
+
+        /* ---- 声音：优先 AAC（mp4a），杜比 / Hi-Res 部分机型解不了 ---- */
+        val aArr = dash.optJSONArray("audio") ?: JSONArray()
+        val audios = ArrayList<DashTrack>()
+        for (i in 0 until aArr.length()) {
+            val o = aArr.optJSONObject(i) ?: continue
+            val url = dashTrackUrl(o) ?: continue
+            audios.add(DashTrack(o.optInt("id"), o.optString("codecs").lowercase(),
+                o.optLong("bandwidth"), url))
+        }
+        if (audios.isEmpty()) throw RuntimeException("dash 没有音频流")
+        val aac = audios.filter { it.codec.contains("mp4a") }
+        val pickAudio = (if (aac.isNotEmpty()) aac else audios).maxByOrNull { it.bandwidth }
+            ?: throw RuntimeException("dash 没有音频档")
+
+        /* ---- 档位菜单：只列真的解得了的画面档，前端据此做菜，不列空档 ---- */
+        val accept = JSONArray()
+        for (q in byQn.keys.sortedDescending()) {
+            accept.put(JSONObject().put("qn", q).put("desc", QN_DESC[q] ?: "$q"))
+        }
+        val durMs = dash.optLong("duration").let { if (it > 0) it * 1000 else data.optLong("timelength") }
+        return JSONObject()
+            .put("media", pick.url)
+            .put("audio", pickAudio.url)
+            .put("split", true)
+            .put("format", "dash")
+            .put("quality", pickQn)
+            .put("qualityDesc", QN_DESC[pickQn] ?: "$pickQn")
+            .put("accept", accept)
+            .put("length", durMs)
+            .put("logged", hasSess())
+    }
+
+    /** baseUrl 缺失时用 backupUrl 兜底；统一升 https（本地代理只放 https）。 */
+    private fun dashTrackUrl(o: JSONObject): String? {
+        val b = o.optString("baseUrl").ifEmpty { o.optString("base_url") }
+        if (b.isNotEmpty()) return toHttps(b)
+        val bu = o.optJSONArray("backupUrl") ?: o.optJSONArray("backup_url") ?: return null
+        for (i in 0 until bu.length()) {
+            val u = bu.optString(i)
+            if (u.isNotEmpty()) return toHttps(u)
+        }
+        return null
+    }
+
+    /** 合流 MP4（fnval=1）。B 站对直播回放只给到 720P，作为 DASH 不可用时的兜底。 */
+    private fun mp4PlayUrl(bvid: String, cid: String, qn: Int): JSONObject {
         // 必须带登录 Cookie：匿名请求 B 站最高只给 720P（qn=64），带 SESSDATA 才放 1080P（qn=80）。
         // 未登录时不报错，B 站自动降到匿名可用档，真实档位由 accept 体现。
         val d = getJson(
@@ -1327,6 +1463,9 @@ object BiliApi {
         }
         return JSONObject()
             .put("media", media)
+            .put("audio", "")
+            .put("split", false)
+            .put("format", "mp4")
             .put("length", data.optLong("timelength"))
             .put("quality", quality)
             .put("qualityDesc", QN_DESC[quality] ?: "$quality")
